@@ -2,7 +2,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from pipeline import _format_ytdlp_timestamp, background_pipeline
+from pipeline import _YOUTUBE_FORMAT_SELECTOR, _format_ytdlp_timestamp, background_pipeline
 
 
 class YouTubeDownloadTests(unittest.TestCase):
@@ -41,6 +41,13 @@ class YouTubeDownloadTests(unittest.TestCase):
         command = self.run.call_args.args[0]
         section_index = command.index("--download-sections") + 1
         self.assertEqual(command[section_index], "*00:01:20.000-00:01:45.250")
+        format_selector = command[command.index("-f") + 1]
+        self.assertEqual(format_selector, _YOUTUBE_FORMAT_SELECTOR)
+        self.assertTrue(format_selector.startswith(
+            "bestvideo[ext=mp4][protocol!=m3u8][protocol!=m3u8_native]+"
+        ))
+        self.assertIn("/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+                      format_selector)
 
     def test_download_without_end_time_requests_the_rest_of_the_video(self):
         self.run_pipeline("0", None)
@@ -57,6 +64,11 @@ class YouTubeDownloadTests(unittest.TestCase):
         ]
 
         self.run_pipeline("1:20", "2:00")
+
+        section_command = self.run.call_args_list[0].args[0]
+        full_download_command = self.run.call_args_list[1].args[0]
+        self.assertEqual(full_download_command[full_download_command.index("-f") + 1],
+                         section_command[section_command.index("-f") + 1])
 
         trim_command = self.run.call_args_list[2].args[0]
         self.assertEqual(trim_command[trim_command.index("-ss") + 1], "80.000")

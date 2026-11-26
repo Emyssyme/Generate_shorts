@@ -15,6 +15,13 @@ from ffmpeg_utils import ffmpeg_env
 from gpu import GPU_ENCODER_QUALITY, select_auto_gpu_encoder
 from jobs import _active_subprocesses, active_jobs, fetch_youtube_title, job_cancel_events, jobs_lock, make_project_name, update_job
 
+_YOUTUBE_FORMAT_SELECTOR = (
+    "bestvideo[ext=mp4][protocol!=m3u8][protocol!=m3u8_native]+"
+    "bestaudio[ext=m4a][protocol!=m3u8][protocol!=m3u8_native]/"
+    "best[ext=mp4][protocol!=m3u8][protocol!=m3u8_native]/"
+    "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+)
+
 
 def find_script(name):
     """Locate a helper script by name in the current directory or its parent.
@@ -381,7 +388,7 @@ def background_pipeline(job_id, url=None, upload_path=None, start_time="0", end_
             section_end = _format_ytdlp_timestamp(end_time) if end_time else "inf"
             cmd = [
                 "yt-dlp", "--download-sections", f"*{section_start}-{section_end}",
-                "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+                "-f", _YOUTUBE_FORMAT_SELECTOR,
                 "--force-keyframes-at-cuts", "--no-check-certificate", "-o", cut_path, url
             ]
             try:
@@ -391,7 +398,7 @@ def background_pipeline(job_id, url=None, upload_path=None, start_time="0", end_
                 update_job(job_id, log="section download failed, falling back to full download and manual trim")
                 full = os.path.join(DOWNLOADS_DIR, f"job_{job_id}_full.mp4")
                 subprocess.run([
-                    "yt-dlp", "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+                    "yt-dlp", "-f", _YOUTUBE_FORMAT_SELECTOR,
                     "-o", full, url
                 ], check=True, timeout=1800)
                 start_sec = _time_to_seconds(start_time)
