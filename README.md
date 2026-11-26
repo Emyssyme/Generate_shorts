@@ -50,7 +50,7 @@ The app will redirect to the login page, then the video cut interface.
 - If the web page appears to hang on "downloading video", check the logs or the server console – yt-dlp may still be running and large
   segments can take a long time to fetch.  In some cases yt-dlp has to download more data than the requested slice, there is
   unfortunately no way around that in the general case; the tool tries to use ``--download-sections`` but will fall back to full
-  download followed by an ffmpeg trim.
+  download followed by an ffmpeg trim. The fallback re-encodes the selected interval so its start and end are accurate.
 - The application exposes a simple HTML interface; no additional frontend build is required.
 
 ## GPU / Hardware Acceleration

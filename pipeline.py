@@ -326,6 +326,16 @@ def _time_to_seconds(t_val):
             return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
     return float(t_str)
 
+
+def _format_ytdlp_timestamp(t_val):
+    """Convert accepted user time formats to yt-dlp's HH:MM:SS.mmm format."""
+    total_milliseconds = round(_time_to_seconds(t_val) * 1000)
+    hours, remainder = divmod(total_milliseconds, 3_600_000)
+    minutes, remainder = divmod(remainder, 60_000)
+    seconds, milliseconds = divmod(remainder, 1000)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{milliseconds:03d}"
+
+
 def _is_cancelled(job_id):
     """Check if the job has been cancelled.  Should be called periodically
     during long-running pipeline operations."""
@@ -367,8 +377,10 @@ def background_pipeline(job_id, url=None, upload_path=None, start_time="0", end_
         cut_path = os.path.join(DOWNLOADS_DIR, f"job_{job_id}_cut.mp4")
         if url:
             update_job(job_id, status="downloading", log=f"yt-dlp {url} ({start_time}-{end_time})")
+            section_start = _format_ytdlp_timestamp(start_time)
+            section_end = _format_ytdlp_timestamp(end_time) if end_time else "inf"
             cmd = [
-                "yt-dlp", "--download-sections", f"*{start_time}-{end_time or 'inf'}",
+                "yt-dlp", "--download-sections", f"*{section_start}-{section_end}",
                 "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
                 "--force-keyframes-at-cuts", "--no-check-certificate", "-o", cut_path, url
             ]
@@ -382,10 +394,15 @@ def background_pipeline(job_id, url=None, upload_path=None, start_time="0", end_
                     "yt-dlp", "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
                     "-o", full, url
                 ], check=True, timeout=1800)
-                ff = ["ffmpeg", "-y", "-i", full, "-ss", start_time]
+                start_sec = _time_to_seconds(start_time)
+                ff = ["ffmpeg", "-y", "-ss", f"{start_sec:.3f}", "-i", full]
                 if end_time:
-                    ff += ["-to", end_time]
-                ff += ["-c", "copy", cut_path]
+                    duration = _time_to_seconds(end_time) - start_sec
+                    ff += ["-t", f"{duration:.3f}"]
+                ff += [
+                    "-c:v", "libx264", "-c:a", "aac", "-preset", "fast", "-crf", "22",
+                    "-avoid_negative_ts", "make_zero", cut_path
+                ]
                 subprocess.run(ff, check=True, timeout=600, env=ffmpeg_env())
         else:
             # Verificăm dacă avem nevoie de o tăiere sau folosim direct fișierul original
