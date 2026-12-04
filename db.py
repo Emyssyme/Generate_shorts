@@ -8,27 +8,9 @@ import sqlite3
 from config import CACHE_DB, DOWNLOADS_DIR, TEMPLATES_DB, TEMPLATE_ASSETS_DIR
 
 
-def init_cache():
-    conn = sqlite3.connect(CACHE_DB)
+def init_cache(db_path=None):
+    conn = sqlite3.connect(db_path or CACHE_DB)
     c = conn.cursor()
-    # old versions may lack skip_unsilence column -- add if necessary
-    c.execute("PRAGMA table_info(cache)")
-    columns = [row[1] for row in c.fetchall()]
-    if 'skip_unsilence' not in columns:
-        try:
-            c.execute('ALTER TABLE cache ADD COLUMN skip_unsilence INTEGER DEFAULT 0')
-        except Exception:
-            pass
-    if 'skip_cropping' not in columns:
-        try:
-            c.execute('ALTER TABLE cache ADD COLUMN skip_cropping INTEGER DEFAULT 0')
-        except Exception:
-            pass
-    if 'skip_subtitles' not in columns:
-        try:
-            c.execute('ALTER TABLE cache ADD COLUMN skip_subtitles INTEGER DEFAULT 0')
-        except Exception:
-            pass
     c.execute('''
         CREATE TABLE IF NOT EXISTS cache (
             url TEXT,
@@ -39,9 +21,43 @@ def init_cache():
             skip_unsilence INTEGER DEFAULT 0,
             skip_cropping INTEGER DEFAULT 0,
             skip_subtitles INTEGER DEFAULT 0,
-            UNIQUE(url, start, end, skip_unsilence, skip_cropping, skip_subtitles)
+            subtitle_method TEXT DEFAULT 'auto',
+            language TEXT DEFAULT 'ro',
+            UNIQUE(url, start, end, skip_unsilence, skip_cropping, skip_subtitles, subtitle_method, language)
         )
     ''')
+    c.execute("PRAGMA table_info(cache)")
+    columns = [row[1] for row in c.fetchall()]
+    if 'subtitle_method' not in columns or 'language' not in columns:
+        # Rebuild table so the UNIQUE constraint includes subtitle_method and language
+        c.execute('''
+            CREATE TABLE cache_new (
+                url TEXT,
+                start TEXT,
+                end TEXT,
+                video TEXT,
+                srt TEXT,
+                skip_unsilence INTEGER DEFAULT 0,
+                skip_cropping INTEGER DEFAULT 0,
+                skip_subtitles INTEGER DEFAULT 0,
+                subtitle_method TEXT DEFAULT 'auto',
+                language TEXT DEFAULT 'ro',
+                UNIQUE(url, start, end, skip_unsilence, skip_cropping, skip_subtitles, subtitle_method, language)
+            )
+        ''')
+        su_col = 'skip_unsilence' if 'skip_unsilence' in columns else '0'
+        sc_col = 'skip_cropping' if 'skip_cropping' in columns else '0'
+        ss_col = 'skip_subtitles' if 'skip_subtitles' in columns else '0'
+        sm_col = "COALESCE(subtitle_method, 'auto')" if 'subtitle_method' in columns else "'auto'"
+        lg_col = "COALESCE(language, 'ro')" if 'language' in columns else "'ro'"
+        c.execute(f'''
+            INSERT OR IGNORE INTO cache_new
+            (url, start, end, video, srt, skip_unsilence, skip_cropping, skip_subtitles, subtitle_method, language)
+            SELECT url, start, end, video, srt, {su_col}, {sc_col}, {ss_col}, {sm_col}, {lg_col}
+            FROM cache
+        ''')
+        c.execute('DROP TABLE cache')
+        c.execute('ALTER TABLE cache_new RENAME TO cache')
     conn.commit()
     conn.close()
 
@@ -170,26 +186,48 @@ def delete_template(name):
 init_cache()
 init_templates_db()
 
-def find_cache(url, start, end, skip_unsilence=False, skip_cropping=False, skip_subtitles=False):
-    conn = sqlite3.connect(CACHE_DB)
+def find_cache(url, start, end, skip_unsilence=False, skip_cropping=False, skip_subtitles=False,
+               subtitle_method='auto', language='ro', db_path=None):
+    conn = sqlite3.connect(db_path or CACHE_DB)
     c = conn.cursor()
-    c.execute('SELECT video, srt FROM cache WHERE url=? AND start=? AND end=? AND skip_unsilence=? AND skip_cropping=? AND skip_subtitles=?',
-              (url or '', start or '', end or '', int(skip_unsilence), int(skip_cropping), int(skip_subtitles)))
+    method_key = 'none' if skip_subtitles else (subtitle_method or 'auto')
+    lang_key = 'none' if skip_subtitles else (language or 'ro')
+    c.execute(
+        'SELECT video, srt FROM cache WHERE url=? AND start=? AND end=? '
+        'AND skip_unsilence=? AND skip_cropping=? AND skip_subtitles=? '
+        'AND subtitle_method=? AND language=?',
+        (url or '', start or '', end or '', int(skip_unsilence), int(skip_cropping),
+         int(skip_subtitles), method_key, lang_key),
+    )
     row = c.fetchone()
     conn.close()
     return row  # either None or (video, srt)
 
-def store_cache(url, start, end, video, srt, skip_unsilence=False, skip_cropping=False, skip_subtitles=False):
-    conn = sqlite3.connect(CACHE_DB)
+
+def store_cache(url, start, end, video, srt, skip_unsilence=False, skip_cropping=False, skip_subtitles=False,
+                subtitle_method='auto', language='ro', db_path=None):
+    conn = sqlite3.connect(db_path or CACHE_DB)
     c = conn.cursor()
+    method_key = 'none' if skip_subtitles else (subtitle_method or 'auto')
+    lang_key = 'none' if skip_subtitles else (language or 'ro')
     try:
-        if video is None or srt is None:
+        if video is None:
             # remove stale entry for this configuration
-            c.execute('DELETE FROM cache WHERE url=? AND start=? AND end=? AND skip_unsilence=? AND skip_cropping=? AND skip_subtitles=?',
-                      (url or '', start or '', end or '', int(skip_unsilence), int(skip_cropping), int(skip_subtitles)))
+            c.execute(
+                'DELETE FROM cache WHERE url=? AND start=? AND end=? '
+                'AND skip_unsilence=? AND skip_cropping=? AND skip_subtitles=? '
+                'AND subtitle_method=? AND language=?',
+                (url or '', start or '', end or '', int(skip_unsilence), int(skip_cropping),
+                 int(skip_subtitles), method_key, lang_key),
+            )
         else:
-            c.execute('INSERT OR REPLACE INTO cache (url, start, end, video, srt, skip_unsilence, skip_cropping, skip_subtitles) VALUES (?,?,?,?,?,?,?,?)',
-                      (url or '', start or '', end or '', video, srt, int(skip_unsilence), int(skip_cropping), int(skip_subtitles)))
+            c.execute(
+                'INSERT OR REPLACE INTO cache '
+                '(url, start, end, video, srt, skip_unsilence, skip_cropping, skip_subtitles, subtitle_method, language) '
+                'VALUES (?,?,?,?,?,?,?,?,?,?)',
+                (url or '', start or '', end or '', video, srt, int(skip_unsilence),
+                 int(skip_cropping), int(skip_subtitles), method_key, lang_key),
+            )
         conn.commit()
     finally:
         conn.close()

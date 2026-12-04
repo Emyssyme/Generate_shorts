@@ -1,4 +1,5 @@
 """Processing pipeline: download/cut, unsilence, crop, subtitles + submit_job()."""
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import os
 import re
@@ -9,11 +10,13 @@ import threading
 import time
 import traceback
 
-from config import BASE_DIR, DOWNLOADS_DIR
+from config import BASE_DIR, DOWNLOADS_DIR, MAX_CONCURRENT_JOBS
 from db import find_cache, store_cache
-from ffmpeg_utils import ffmpeg_env
+from ffmpeg_utils import ffmpeg_env, is_h264
 from gpu import GPU_ENCODER_QUALITY, select_auto_gpu_encoder
-from jobs import _active_subprocesses, active_jobs, fetch_youtube_title, job_cancel_events, jobs_lock, make_project_name, update_job
+from jobs import _active_subprocesses, active_jobs, fetch_youtube_title, job_cancel_events, jobs_lock, make_project_name, save_job, update_job
+
+_job_executor = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_JOBS, thread_name_prefix="pipeline-job")
 
 _YOUTUBE_FORMAT_SELECTOR = (
     "bestvideo[ext=mp4][protocol!=m3u8][protocol!=m3u8_native]+"
@@ -140,10 +143,12 @@ def run_crop(input_video, output_dir, overlay=None, job_id=None):
     # script names output as <basename>_processed.mp4
     base = os.path.splitext(os.path.basename(input_video))[0]
     cropped = os.path.join(output_dir, base + "_processed.mp4")
-    # verify output file exists before trying to transcode
+    # verify output file exists before returning or transcoding
     if not os.path.exists(cropped):
         raise RuntimeError(f"crop script did not produce output file: {cropped}")
-    # always transcode to h264 for browser compatibility
+    if is_h264(cropped):
+        return cropped
+    # fallback transcode to h264 if crop output used an incompatible codec
     trans = os.path.join(output_dir, base + "_processed_h264.mp4")
     try:
         # Use GPU encoder for the transcode step if available (faster, less CPU)
@@ -170,24 +175,16 @@ def run_crop(input_video, output_dir, overlay=None, job_id=None):
         return cropped
 
 
-def run_subtitles(input_video, output_dir, model="large", max_length=22, job_id=None, method="auto", gemini_user_key=""):
-    """Generate subtitles for a single video.
-
-    If ``job_id`` is passed, stream the helper script's output into the job log
-    and register the subprocess so it can be killed via the cancel mechanism.
-
-    ``method`` can be:
-      - ``"google"``  – use Gemini API (requires GOOGLE_API_KEY_1 / GOOGLE_API_KEY_2, or hardcoded keys)
-      - ``"whisper"`` – use local faster-whisper model (int8 quantized)
-      - ``"auto"``    – try Gemini first, fall back to faster-whisper (default)
-    ``gemini_user_key`` – optional user-provided API key from the UI (highest priority)
-
-    Returns a tuple ``(srt_path, ass_path)`` — the ASS file contains word-level
-    karaoke tags for per-word highlighting during video rendering.
-    """
+def run_subtitles(input_video, output_dir, model="large", max_length=22, job_id=None,
+                  method="auto", gemini_user_key="", language="ro", strip_fillers=False):
+    """Generate subtitles for a single video."""
     script = find_script("_generate_subtitles.py")
+    sub_timeout = max(300, int(os.getenv("WHISPER_TIMEOUT", "1800")))
     cmd = [sys.executable, script, "--input", input_video, "--output", output_dir,
-           "--model", model, "--max-length", str(max_length), "--method", method]
+           "--model", model or "large", "--language", language or "ro",
+           "--max-length", str(max_length), "--method", method]
+    if strip_fillers:
+        cmd.append("--strip-fillers")
 
     # 1. Prepare environment variables to force the child process into UTF-8 Mode
     sub_env = os.environ.copy()
@@ -199,7 +196,7 @@ def run_subtitles(input_video, output_dir, model="large", max_length=22, job_id=
             update_job(job_id, log="using user-provided Gemini API key from UI")
 
     if job_id:
-        update_job(job_id, log=f"starting subtitle generation (method={method})")
+        update_job(job_id, log=f"starting subtitle generation (method={method}, model={model}, lang={language})")
 
         # 2. Added encoding='utf-8' and passed the sub_env
         proc = subprocess.Popen(
@@ -224,7 +221,7 @@ def run_subtitles(input_video, output_dir, model="large", max_length=22, job_id=
                     proc.wait(timeout=10)
                     raise RuntimeError("subtitle generation cancelled by user")
 
-            proc.wait(timeout=300)  # 5-minute timeout for subtitle generation
+            proc.wait(timeout=sub_timeout)
             if proc.returncode != 0:
                 raise RuntimeError(f"subtitle generation failed (see logs); rc={proc.returncode}")
         finally:
@@ -237,7 +234,7 @@ def run_subtitles(input_video, output_dir, model="large", max_length=22, job_id=
             text=True,
             encoding='utf-8',
             env=sub_env,
-            timeout=300  # 5-minute timeout for subtitle generation
+            timeout=sub_timeout
         )
         if result.returncode != 0:
             raise RuntimeError(f"subtitle generation failed: {result.stderr}")
@@ -350,7 +347,36 @@ def _is_cancelled(job_id):
     return evt is not None and evt.is_set()
 
 
-def background_pipeline(job_id, url=None, upload_path=None, start_time="0", end_time=None, skip_unsilence=False, skip_cropping=False, skip_subtitles=False, subtitle_method="auto", gemini_user_key="", project_label=None, created_at=None):
+def cleanup_intermediate_files(candidates, keep_paths=()):
+    """Remove intermediate pipeline files that are not in ``keep_paths``."""
+    keep_abs = {os.path.abspath(p) for p in keep_paths if p}
+    for path in candidates:
+        if not path:
+            continue
+        abs_p = os.path.abspath(path)
+        if abs_p in keep_abs:
+            continue
+        try:
+            if os.path.isfile(abs_p):
+                os.remove(abs_p)
+        except Exception:
+            pass
+
+
+def send_webhook(webhook_url, payload):
+    """Fire-and-forget JSON webhook notification on completion/failure."""
+    if not webhook_url:
+        return
+    def _post():
+        try:
+            import requests
+            requests.post(webhook_url, json=payload, timeout=10)
+        except Exception as exc:
+            print(f"warning: webhook POST to {webhook_url} failed: {exc}")
+    threading.Thread(target=_post, daemon=True).start()
+
+
+def background_pipeline(job_id, url=None, upload_path=None, start_time="0", end_time=None, skip_unsilence=False, skip_cropping=False, skip_subtitles=False, subtitle_method="auto", gemini_user_key="", project_label=None, created_at=None, language="ro", whisper_model="large", strip_fillers=False, webhook_url=None):
     """Background thread that cuts/downloads then optionally unsilences, crops, subtitles.
 
     ``skip_unsilence`` is used when the user knows the clip already has clean audio.
@@ -364,7 +390,14 @@ def background_pipeline(job_id, url=None, upload_path=None, start_time="0", end_
     Checks ``job_cancel_events[job_id]`` between major steps and aborts gracefully
     if the user has requested cancellation.
     """
-    update_job(job_id, status="starting", log="job created")
+    if _is_cancelled(job_id):
+        update_job(job_id, status="cancelled", log="cancelled while queued")
+        job_cancel_events.pop(job_id, None)
+        return
+
+    update_job(job_id, status="starting", log="job started")
+    intermediate_files = []
+    final_keep = []
     try:
         # project name = source file / video title + date and time
         try:
@@ -382,6 +415,7 @@ def background_pipeline(job_id, url=None, upload_path=None, start_time="0", end_
 
         # determine source for cutting
         cut_path = os.path.join(DOWNLOADS_DIR, f"job_{job_id}_cut.mp4")
+        intermediate_files.append(cut_path)
         if url:
             update_job(job_id, status="downloading", log=f"yt-dlp {url} ({start_time}-{end_time})")
             section_start = _format_ytdlp_timestamp(start_time)
@@ -397,6 +431,7 @@ def background_pipeline(job_id, url=None, upload_path=None, start_time="0", end_
                 # some videos/datacenters don't support range requests; fall back to full
                 update_job(job_id, log="section download failed, falling back to full download and manual trim")
                 full = os.path.join(DOWNLOADS_DIR, f"job_{job_id}_full.mp4")
+                intermediate_files.append(full)
                 subprocess.run([
                     "yt-dlp", "-f", _YOUTUBE_FORMAT_SELECTOR,
                     "-o", full, url
@@ -455,6 +490,7 @@ def background_pipeline(job_id, url=None, upload_path=None, start_time="0", end_
         else:
             update_job(job_id, status="unsilencing", log="calling unsilence script")
             unsilenced = os.path.join(DOWNLOADS_DIR, f"job_{job_id}_unsilenced.mp4")
+            intermediate_files.append(unsilenced)
             run_unsilence(cut_path, unsilenced, job_id=job_id)
             # verify unsilence actually produced a file
             if not os.path.exists(unsilenced) or os.path.getsize(unsilenced) < 1000:
@@ -472,6 +508,9 @@ def background_pipeline(job_id, url=None, upload_path=None, start_time="0", end_
         else:
             update_job(job_id, status="cropping", log="running crop script")
             cropped = run_crop(unsilenced, DOWNLOADS_DIR, job_id=job_id)
+            if cropped.endswith("_processed_h264.mp4"):
+                raw_processed = cropped[:-len("_processed_h264.mp4")] + "_processed.mp4"
+                intermediate_files.append(raw_processed)
 
         # ── cancel check after cropping ──────────────────────────────
         if _is_cancelled(job_id):
@@ -483,13 +522,18 @@ def background_pipeline(job_id, url=None, upload_path=None, start_time="0", end_
             srtfile, assfile = None, None
         else:
             update_job(job_id, status="subtitling",
-                       log=f"generating subtitles on: {os.path.basename(cropped)} (method={subtitle_method})")
-            srtfile, assfile = run_subtitles(cropped, DOWNLOADS_DIR, job_id=job_id, method=subtitle_method, gemini_user_key=gemini_user_key)
+                       log=f"generating subtitles on: {os.path.basename(cropped)} (method={subtitle_method}, lang={language}, model={whisper_model})")
+            srtfile, assfile = run_subtitles(
+                cropped, DOWNLOADS_DIR, model=whisper_model, job_id=job_id,
+                method=subtitle_method, gemini_user_key=gemini_user_key,
+                language=language, strip_fillers=strip_fillers,
+            )
 
             # sanity check: ensure subtitles were actually written
             if not os.path.exists(srtfile):
                 raise RuntimeError(f"subtitle file not found after generation: {srtfile}")
 
+        final_keep = [cropped, srtfile, assfile]
         update_job(job_id, status="completed",
                    video=os.path.basename(cropped),
                    srt=os.path.basename(srtfile) if srtfile else None,
@@ -499,7 +543,15 @@ def background_pipeline(job_id, url=None, upload_path=None, start_time="0", end_
         if url:
             store_cache(url, start_time, end_time,
                         os.path.basename(cropped), os.path.basename(srtfile) if srtfile else None,
-                        skip_unsilence=skip_unsilence, skip_cropping=skip_cropping, skip_subtitles=skip_subtitles)
+                        skip_unsilence=skip_unsilence, skip_cropping=skip_cropping,
+                        skip_subtitles=skip_subtitles, subtitle_method=subtitle_method, language=language or 'ro')
+        send_webhook(webhook_url, {
+            'event': 'project.completed',
+            'job_id': job_id,
+            'status': 'completed',
+            'video': os.path.basename(cropped),
+            'srt': os.path.basename(srtfile) if srtfile else None,
+        })
     except Exception as e:
         # If the job was already cancelled, don't overwrite with an error
         if _is_cancelled(job_id):
@@ -508,7 +560,15 @@ def background_pipeline(job_id, url=None, upload_path=None, start_time="0", end_
             error_trace = traceback.format_exc()
             update_job(job_id, status="error", msg=str(e), trace=error_trace)
             print(f"[job {job_id}] Exception: {error_trace}")
+            send_webhook(webhook_url, {
+                'event': 'project.error',
+                'job_id': job_id,
+                'status': 'error',
+                'error': str(e),
+            })
     finally:
+        if final_keep:
+            cleanup_intermediate_files(intermediate_files, keep_paths=final_keep)
         # Clean up cancel event and subprocess reference
         job_cancel_events.pop(job_id, None)
         _active_subprocesses.pop(job_id, None)
@@ -547,13 +607,9 @@ def validate_times(start_time, end_time):
 
 def submit_job(*, job_id=None, url=None, file=None, start_time="0", end_time=None,
                skip_unsilence=False, skip_cropping=False, skip_subtitles=False,
-               subtitle_method="auto", gemini_user_key="", project_label=None):
-    """Validate a request, then start the pipeline in a background thread.
-
-    ``file`` is a werkzeug ``FileStorage`` (or None). ``project_label`` overrides
-    the name taken from the uploaded file / video title.
-    Returns ``{'job_id': str, 'cached': bool}``. Raises ``ValueError`` on bad input.
-    """
+               subtitle_method="auto", gemini_user_key="", project_label=None,
+               language="ro", whisper_model="large", strip_fillers=False, webhook_url=None):
+    """Validate a request, then start the pipeline in a background thread."""
     url = (url or '').strip() or None
     has_file = bool(file is not None and getattr(file, 'filename', ''))
     if not url and not has_file:
@@ -563,6 +619,9 @@ def submit_job(*, job_id=None, url=None, file=None, start_time="0", end_time=Non
     validate_times(start_time, end_time)
     if subtitle_method not in ('google', 'whisper', 'auto'):
         subtitle_method = 'auto'
+    language = (language or 'ro').strip() or 'ro'
+    whisper_model = (whisper_model or 'large').strip() or 'large'
+    webhook_url = (webhook_url or '').strip() or None
 
     job_id = sanitize_job_id(job_id) or new_job_id()
     created_at = datetime.datetime.now()
@@ -577,7 +636,7 @@ def submit_job(*, job_id=None, url=None, file=None, start_time="0", end_time=Non
     # a URL-only request may be answered from the cache
     if url and not upload_path:
         flags = dict(skip_unsilence=skip_unsilence, skip_cropping=skip_cropping,
-                     skip_subtitles=skip_subtitles)
+                     skip_subtitles=skip_subtitles, subtitle_method=subtitle_method, language=language)
         cached = find_cache(url, start_time, end_time, **flags)
         if cached:
             video_name, srt_name = cached
@@ -592,19 +651,22 @@ def submit_job(*, job_id=None, url=None, file=None, start_time="0", end_time=Non
                         'video': video_name,
                         'srt': srt_name,
                     }
+                    save_job(job_id)
                 return {'job_id': job_id, 'cached': True}
             # stale cache entry: drop it and process normally
             store_cache(url, start_time, end_time, None, None, **flags)
 
     job_cancel_events[job_id] = threading.Event()
-    threading.Thread(
-        target=background_pipeline,
-        kwargs=dict(job_id=job_id, url=url, upload_path=upload_path,
-                    start_time=start_time, end_time=end_time,
-                    skip_unsilence=skip_unsilence, skip_cropping=skip_cropping,
-                    skip_subtitles=skip_subtitles, subtitle_method=subtitle_method,
-                    gemini_user_key=gemini_user_key, project_label=project_label,
-                    created_at=created_at.isoformat()),
-        daemon=True,
-    ).start()
+    update_job(job_id, status='queued', log='job queued')
+    _job_executor.submit(
+        background_pipeline,
+        job_id=job_id, url=url, upload_path=upload_path,
+        start_time=start_time, end_time=end_time,
+        skip_unsilence=skip_unsilence, skip_cropping=skip_cropping,
+        skip_subtitles=skip_subtitles, subtitle_method=subtitle_method,
+        gemini_user_key=gemini_user_key, project_label=project_label,
+        created_at=created_at.isoformat(),
+        language=language, whisper_model=whisper_model,
+        strip_fillers=strip_fillers, webhook_url=webhook_url,
+    )
     return {'job_id': job_id, 'cached': False}

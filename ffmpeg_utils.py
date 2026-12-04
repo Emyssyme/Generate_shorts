@@ -60,6 +60,48 @@ def is_h264(video_path: str) -> bool:
         return False
 
 
+def has_audio_stream(video_path: str) -> bool:
+    """Return True if the given file contains at least one audio stream."""
+    try:
+        r = subprocess.run(
+            ['ffprobe', '-v', 'error', '-select_streams', 'a',
+             '-show_entries', 'stream=index', '-of', 'csv=p=0', video_path],
+            capture_output=True, text=True, env=ffmpeg_env()
+        )
+        return bool(r.stdout.strip())
+    except Exception:
+        return False
+
+
+def get_video_duration(video_path: str) -> float:
+    """Return video duration in seconds via ffprobe, or 0.0 on failure."""
+    try:
+        r = subprocess.run(
+            ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+             '-of', 'default=noprint_wrappers=1:nokey=1', video_path],
+            capture_output=True, text=True, env=ffmpeg_env()
+        )
+        val = r.stdout.strip()
+        return float(val) if val else 0.0
+    except Exception:
+        return 0.0
+
+
+def get_video_duration(video_path: str) -> float:
+    """Return video duration in seconds via ffprobe, or 0.0 on failure."""
+    try:
+        r = subprocess.run(
+            ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+             '-of', 'default=noprint_wrappers=1:nokey=1', video_path],
+            capture_output=True, text=True, env=ffmpeg_env()
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            return max(0.0, float(r.stdout.strip()))
+    except Exception:
+        pass
+    return 0.0
+
+
 def transcode_to_h264(src_path: str) -> str:
     """Transcode `src_path` to h264 if it isn't already, returning new filename.
 

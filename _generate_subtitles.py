@@ -10,31 +10,30 @@ import threading
 import requests
 from moviepy import VideoFileClip
 
-# ── faster-whisper (INT8 quantized, large model) ─────────────────────────
-_faster_whisper_model = None
+# ── faster-whisper (INT8 quantized, per-model cache) ────────────────────────
+_faster_whisper_models = {}
+_whisper_model_lock = threading.Lock()
 
-def _get_faster_whisper_model():
-    """Load faster-whisper large model with int8 quantization (lazy, cached)."""
-    global _faster_whisper_model
-    if _faster_whisper_model is None:
-        from faster_whisper import WhisperModel
-        print("Loading faster-whisper large model (int8 quantization)…")
-        _faster_whisper_model = WhisperModel(
-            "large",
-            device="cpu",
-            compute_type="int8",
-        )
-        print("faster-whisper model loaded.")
-    return _faster_whisper_model
+
+def _get_faster_whisper_model(model_name="large"):
+    """Load faster-whisper model with int8 quantization (lazy, cached per model_name)."""
+    model_name = (model_name or "large").strip()
+    with _whisper_model_lock:
+        if model_name not in _faster_whisper_models:
+            from faster_whisper import WhisperModel
+            print(f"Loading faster-whisper '{model_name}' model (int8 quantization)…")
+            _faster_whisper_models[model_name] = WhisperModel(
+                model_name,
+                device="cpu",
+                compute_type="int8",
+            )
+            print(f"faster-whisper '{model_name}' model loaded.")
+        return _faster_whisper_models[model_name]
 
 # ═══════════════════════════════════════════════════════════════════════════
 #  Gemini API helpers (generativelanguage.googleapis.com)
 #  – models newer than gemini‑1.5‑flash (e.g. gemini‑2.0‑flash, gemini‑2.5‑flash)
 # ═══════════════════════════════════════════════════════════════════════════
-
-# ── Hardcoded fallback keys (used when the user does not provide their own) ──
-_HARDCODED_GEMINI_KEY_1 = ""  # ← paste your primary key here
-_HARDCODED_GEMINI_KEY_2 = ""  # ← paste your secondary (quota‑fallback) key here
 
 GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 GEMINI_DEFAULT_MODEL = "gemini-2.5-flash"  # model implicit, > gemini‑1.5‑flash
@@ -45,30 +44,22 @@ def _get_gemini_api_keys():
 
     Priority:
       1. GEMINI_USER_KEY env var (from web UI) — highest priority
-      2. GOOGLE_API_KEY_1 / GOOGLE_API_KEY_2 env vars (user‑configured)
-      3. Hardcoded fallback keys (_HARDCODED_GEMINI_KEY_1 / _2)
+      2. GOOGLE_API_KEY_1 / GOOGLE_API_KEY_2 env vars (user-configured)
 
     Duplicates are removed.
     """
     keys = []
     seen = set()
 
-    # 1. User‑provided key from the web UI (highest priority)
+    # 1. User-provided key from the web UI (highest priority)
     ui_key = os.getenv("GEMINI_USER_KEY", "").strip()
     if ui_key and ui_key not in seen:
         keys.append(ui_key)
         seen.add(ui_key)
 
-    # 2. Environment‑variable keys
+    # 2. Environment-variable keys
     for env_name in ("GOOGLE_API_KEY_1", "GOOGLE_API_KEY_2"):
         key = os.getenv(env_name, "").strip()
-        if key and key not in seen:
-            keys.append(key)
-            seen.add(key)
-
-    # 3. Hardcoded fallback keys (used when user hasn't provided any, or as extras)
-    for hard_key in (_HARDCODED_GEMINI_KEY_1, _HARDCODED_GEMINI_KEY_2):
-        key = hard_key.strip()
         if key and key not in seen:
             keys.append(key)
             seen.add(key)
@@ -79,7 +70,7 @@ def _get_gemini_api_keys():
 def _transcribe_gemini(audio_path, language="ro-RO", model=None, max_retries=2):
     """Transcribe audio using Gemini API (generativelanguage.googleapis.com).
 
-    Rotates through GOOGLE_API_KEY_1 / GOOGLE_API_KEY_2 / hardcoded keys
+    Rotates through GEMINI_USER_KEY / GOOGLE_API_KEY_1 / GOOGLE_API_KEY_2
     on quota errors.  Returns a list of segment dicts compatible with
     Whisper's output format, or raises RuntimeError if all keys fail.
     """
@@ -91,7 +82,7 @@ def _transcribe_gemini(audio_path, language="ro-RO", model=None, max_retries=2):
         raise RuntimeError(
             "No Gemini API keys configured. "
             "Set GOOGLE_API_KEY_1 and/or GOOGLE_API_KEY_2 environment variables, "
-            "or edit _HARDCODED_GEMINI_KEY_1 / _HARDCODED_GEMINI_KEY_2 in _generate_subtitles.py."
+            "or provide a key in the web UI."
         )
 
     # Read and encode audio
@@ -105,9 +96,14 @@ def _transcribe_gemini(audio_path, language="ro-RO", model=None, max_retries=2):
 
     audio_b64 = base64.b64encode(audio_bytes).decode("ascii")
 
-    language_name = "Romanian" if language.startswith("ro") else language
+    if not language or language.lower() == "auto":
+        language_name = "limba vorbită în audio (autodetect)"
+    elif language.startswith("ro"):
+        language_name = "Romanian"
+    else:
+        language_name = language
     prompt = (
-        f"Transcrie acest audio în limba {language_name}. "
+        f"Transcrie acest audio în {language_name}. "
         "Returnează DOAR un array JSON valid, fără text înainte sau după. "
         "Fiecare element din array trebuie să aibă exact aceste chei: "
         '"start" (număr, secunde), "end" (număr, secunde), '
@@ -134,10 +130,14 @@ def _transcribe_gemini(audio_path, language="ro-RO", model=None, max_retries=2):
     for key_idx, api_key in enumerate(api_keys):
         for attempt in range(max_retries):
             try:
-                url = GEMINI_API_URL.format(model=model) + f"?key={api_key}"
-                src = "env" if key_idx < len([k for k in api_keys if k not in (_HARDCODED_GEMINI_KEY_1.strip(), _HARDCODED_GEMINI_KEY_2.strip())]) else "hardcoded"
-                print(f"Calling Gemini API ({model}, key {key_idx + 1}/{len(api_keys)} [{src}], attempt {attempt + 1})…")
-                resp = requests.post(url, json=payload, timeout=180)
+                url = GEMINI_API_URL.format(model=model)
+                print(f"Calling Gemini API ({model}, key {key_idx + 1}/{len(api_keys)}, attempt {attempt + 1})…")
+                resp = requests.post(
+                    url,
+                    headers={"x-goog-api-key": api_key},
+                    json=payload,
+                    timeout=180,
+                )
                 if resp.status_code == 200:
                     data = resp.json()
                     return _gemini_result_to_segments(data)
@@ -193,9 +193,14 @@ def _transcribe_gemini_chunked(audio_path, language, model, api_keys):
                 chunk_bytes = f.read()
             audio_b64 = base64.b64encode(chunk_bytes).decode("ascii")
 
-            language_name = "Romanian" if language.startswith("ro") else language
+            if not language or language.lower() == "auto":
+                language_name = "limba vorbită în audio (autodetect)"
+            elif language.startswith("ro"):
+                language_name = "Romanian"
+            else:
+                language_name = language
             prompt = (
-                f"Transcrie acest audio în limba {language_name}. "
+                f"Transcrie acest audio în {language_name}. "
                 "Returnează DOAR un array JSON valid, fără text înainte sau după. "
                 "Fiecare element din array trebuie să aibă exact aceste chei: "
                 '"start" (număr, secunde), "end" (număr, secunde), '
@@ -218,8 +223,13 @@ def _transcribe_gemini_chunked(audio_path, language, model, api_keys):
             success = False
             for key_idx, api_key in enumerate(api_keys):
                 try:
-                    url = GEMINI_API_URL.format(model=model) + f"?key={api_key}"
-                    resp = requests.post(url, json=payload, timeout=180)
+                    url = GEMINI_API_URL.format(model=model)
+                    resp = requests.post(
+                        url,
+                        headers={"x-goog-api-key": api_key},
+                        json=payload,
+                        timeout=180,
+                    )
                     if resp.status_code == 200:
                         data = resp.json()
                         segments = _gemini_result_to_segments(data)
@@ -332,20 +342,22 @@ def _gemini_result_to_segments(data):
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-#  faster-whisper helpers (local model, INT8 quantized, 5-minute timeout)
+#  faster-whisper helpers (local model, INT8 quantized, configurable timeout)
 # ═══════════════════════════════════════════════════════════════════════════
 
-_WHISPER_TIMEOUT = 300  # 5 minutes
+_WHISPER_TIMEOUT = max(60, int(os.getenv("WHISPER_TIMEOUT", "1800")))  # 30 min default
 
-def _transcribe_whisper(audio_path, model_name="large"):
+
+def _transcribe_whisper(audio_path, model_name="large", language="ro"):
     """Transcribe using local faster-whisper model (INT8 quantized).
 
-    Runs the transcription in a background thread with a 5-minute timeout.
-    Returns a list of segment dicts compatible with the rest of the pipeline.
+    Runs the transcription in a background thread with ``_WHISPER_TIMEOUT``.
+    ``language="auto"`` (or empty) enables automatic language detection.
     """
-    model = _get_faster_whisper_model()
+    model = _get_faster_whisper_model(model_name)
+    whisper_lang = None if (not language or language.lower() == "auto") else language.split("-")[0]
 
-    print(f"Transcribing with faster-whisper (int8, timeout={_WHISPER_TIMEOUT}s)…")
+    print(f"Transcribing with faster-whisper (model={model_name}, lang={whisper_lang or 'auto'}, int8, timeout={_WHISPER_TIMEOUT}s)…")
 
     result_container = []
     exception_container = []
@@ -354,7 +366,7 @@ def _transcribe_whisper(audio_path, model_name="large"):
         try:
             segments_raw, info = model.transcribe(
                 audio_path,
-                language="ro",
+                language=whisper_lang,
                 task="transcribe",
                 word_timestamps=True,
                 vad_filter=True,
@@ -439,17 +451,85 @@ def format_ass_timestamp(seconds):
     return f"{hours}:{minutes:02d}:{secs:02d}.{centiseconds:02d}"
 
 
+DEFAULT_FILLER_WORDS = frozenset({
+    "ă", "ăă", "ăăă", "î", "îî", "îîî", "ee", "eee",
+    "hm", "hmm", "uh", "uhm", "um", "umm", "er", "erm",
+})
+
+
+def filter_filler_words(segments, fillers=None):
+    """Remove filler words (e.g. 'ăă', 'ee', 'uh') from segments and word lists."""
+    filler_set = fillers if fillers is not None else DEFAULT_FILLER_WORDS
+    cleaned = []
+    for seg in segments:
+        words_data = seg.get("words") or []
+        if words_data:
+            kept_words = []
+            for w in words_data:
+                raw_w = (w.get("word") or "").strip()
+                norm = re.sub(r"[^\wăâîșțĂÂÎȘȚ]", "", raw_w.lower())
+                if norm and norm in filler_set:
+                    continue
+                if raw_w:
+                    kept_words.append(w)
+            if not kept_words:
+                continue
+            new_text = " ".join(w["word"].strip() for w in kept_words).strip()
+            cleaned.append({
+                "start": kept_words[0].get("start", seg["start"]),
+                "end": kept_words[-1].get("end", seg["end"]),
+                "text": new_text,
+                "words": kept_words,
+            })
+        else:
+            tokens = [t for t in (seg.get("text") or "").split()
+                      if re.sub(r"[^\wăâîșțĂÂÎȘȚ]", "", t.lower()) not in filler_set]
+            if not tokens:
+                continue
+            cleaned.append({
+                "start": seg["start"],
+                "end": seg["end"],
+                "text": " ".join(tokens),
+                "words": [],
+            })
+    return cleaned
+
+
+def _resolve_word_timings(words, seg_start, seg_end, words_data):
+    """Return monotonic non-overlapping (start, end) pairs for ``words``.
+
+    Uses real word-level timestamps when available and valid, falling back
+    to proportional timing if word metadata is absent or mismatched.
+    """
+    n = len(words)
+    seg_dur = seg_end - seg_start
+    if not words_data or len(words_data) != n:
+        wd = seg_dur / n
+        return [(seg_start + i * wd, seg_start + (i + 1) * wd) for i in range(n)]
+
+    timings = []
+    cursor = seg_start
+    for i, wd in enumerate(words_data):
+        raw_s = float(wd.get("start", cursor))
+        raw_e = float(wd.get("end", raw_s + 0.05))
+        s = max(cursor, min(seg_end - 0.02, raw_s))
+        # Ensure we don't starve remaining words
+        max_e = seg_end - 0.02 * (n - 1 - i)
+        e = max(s + 0.02, min(max_e, raw_e))
+        if e <= s:
+            e = min(seg_end, s + 0.02)
+        timings.append((s, e))
+        cursor = e
+    return timings
+
+
 def generate_ass_karaoke(segments, ass_path, max_length):
     """Generate an ASS file with per-word background-highlight rectangles.
 
-    Word timing is computed **proportionally** within each segment (same
-    logic as the canvas preview) so the rendered video matches what the
-    user sees in the editor.  This approach completely avoids the
-    overlapping-timestamp problems that Whisper's word-level timestamps
-    produce when speech is fast.
-
-    Placeholders ``##HLBG##``, ``##HLFG##``, ``##BORD##`` are replaced at
-    render time with the user's chosen colours from the editor UI.
+    Uses real word-level timestamps (clamped monotonically inside each segment)
+    when available, falling back to proportional timing otherwise.
+    Placeholders ``##HLBG##``, ``##HLFG##``, ``##HLALPHA##``, ``##BORD##`` are
+    replaced at render time with the user's chosen colours from the editor UI.
     """
     header = """[Script Info]
 ScriptType: v4.00+
@@ -476,7 +556,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         if seg_duration <= 0:
             continue
 
-        # Split the segment text into words (same logic as canvas preview)
         words = text.split()
         if not words:
             start = format_ass_timestamp(seg_start)
@@ -484,27 +563,17 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             lines.append(f"Dialogue: 0,{start},{end},Default,,0,0,0,,{_clean_text(text)}")
             continue
 
-        word_count = len(words)
-        word_duration = seg_duration / word_count
+        timings = _resolve_word_timings(words, seg_start, seg_end, seg.get("words") or [])
 
-        # For each word position, create a Dialogue event where that word
-        # is highlighted.  Timing is proportional — word i occupies
-        # [seg_start + i*dur, seg_start + (i+1)*dur], matching the
-        # canvas preview exactly.
-        for wi, current_word in enumerate(words):
-            ev_start = seg_start + wi * word_duration
-            ev_end = seg_start + (wi + 1) * word_duration
-
+        for wi, (ev_start, ev_end) in enumerate(timings):
             if ev_end - ev_start < 0.02:
                 continue
 
-            # Build the line: highlighted word gets background box via
-            # \\3c + \\bord, others are plain text.
             parts = []
             for wj, w_text in enumerate(words):
                 if wj == wi:
                     parts.append(
-                        f"{{\\3c&H##HLBG##&\\bord##BORD##\\1c&H##HLFG##&}}"
+                        f"{{\\3c&H##HLBG##&\\3a&H##HLALPHA##&\\bord##BORD##\\1c&H##HLFG##&}}"
                         f"{w_text}"
                         f"{{\\r}}"
                     )
@@ -676,16 +745,118 @@ def generate_srt(segments, srt_path, max_length):
 
     print(f"Subtitle saved to: {srt_path}")
 
-def process_video(video_path, model_name, output_folder, max_length, method="auto"):
+def _call_gemini_text(prompt, api_key=None, model=None):
+    """Send a text-only prompt to Gemini and return the raw response text."""
+    keys = [api_key.strip()] if api_key and api_key.strip() else _get_gemini_api_keys()
+    if not keys:
+        raise RuntimeError("No Gemini API key configured (set GOOGLE_API_KEY_1/2 or provide a key).")
+    model = model or GEMINI_DEFAULT_MODEL
+    url = GEMINI_API_URL.format(model=model)
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.3, "maxOutputTokens": 4096},
+    }
+    last_err = None
+    for key in keys:
+        resp = requests.post(url, headers={"x-goog-api-key": key}, json=payload, timeout=90)
+        if resp.status_code == 200:
+            data = resp.json()
+            parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+            return "".join(p.get("text", "") for p in parts).strip()
+        last_err = RuntimeError(f"Gemini error {resp.status_code}: {resp.text[:300]}")
+        if resp.status_code not in (429, 403):
+            break
+    raise last_err or RuntimeError("Gemini request failed")
+
+
+def _strip_json_fences(raw_text):
+    text = (raw_text or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*\n?", "", text)
+        text = re.sub(r"\n?```\s*$", "", text)
+    return json.loads(text)
+
+
+def generate_youtube_metadata(srt_text, api_key=None, model=None):
+    """Generate YouTube title, description, hashtags, and chapters from SRT."""
+    prompt = (
+        "Pe baza acestei subtitrări SRT, generează metadate pentru YouTube Shorts / YouTube.\n"
+        "Returnează DOAR JSON valid cu cheile:\n"
+        '{"title": "...", "description": "...", "hashtags": ["#..."], "chapters": [{"time": "00:00", "label": "..."}]}\n\n'
+        f"SRT:\n{srt_text[:12000]}"
+    )
+    return _strip_json_fences(_call_gemini_text(prompt, api_key=api_key, model=model))
+
+
+def analyze_highlights(srt_text, api_key=None, model=None):
+    """Propose best viral/short segments from a long transcript SRT."""
+    prompt = (
+        "Analizează această subtitrare SRT și propune cele mai bune 3-8 segmente pentru YouTube Shorts (30-90 secunde fiecare).\n"
+        "Returnează DOAR un array JSON valid de obiecte cu cheile:\n"
+        '[{"start": "HH:MM:SS", "end": "HH:MM:SS", "score": 1-10, "title": "...", "hook": "..."}]\n\n'
+        f"SRT:\n{srt_text[:24000]}"
+    )
+    return _strip_json_fences(_call_gemini_text(prompt, api_key=api_key, model=model))
+
+
+def translate_srt(srt_text, target_language="en", api_key=None, model=None):
+    """Translate SRT subtitles into ``target_language`` while preserving timestamps."""
+    prompt = (
+        f"Translate the following SRT subtitles into '{target_language}'. "
+        "Preserve all subtitle index numbers and exact timestamps (HH:MM:SS,mmm --> HH:MM:SS,mmm) unchanged. "
+        "Return ONLY the valid translated SRT text with no markdown fences or commentary.\n\n"
+        f"{srt_text}"
+    )
+    raw = _call_gemini_text(prompt, api_key=api_key, model=model).strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```(?:srt)?\s*\n?", "", raw)
+        raw = re.sub(r"\n?```\s*$", "", raw)
+    return raw.strip()
+
+
+def refine_word_timestamps_with_aligner(audio_path, segments, language="ro"):
+    """Optionally refine word-level timestamps using whisperx or stable_whisper if installed."""
+    aligner = os.getenv("SUBTITLE_ALIGNER", "auto").strip().lower()
+    if aligner == "none" or not segments:
+        return segments
+    lang_code = (language or "ro").split("-")[0]
+    if lang_code == "auto":
+        lang_code = "ro"
+
+    if aligner in ("auto", "whisperx"):
+        try:
+            import whisperx
+            device = "cpu"
+            align_model, metadata = whisperx.load_align_model(language_code=lang_code, device=device)
+            audio = whisperx.load_audio(audio_path)
+            aligned = whisperx.align(segments, align_model, metadata, audio, device, return_char_alignments=False)
+            if isinstance(aligned, dict) and aligned.get("segments"):
+                print("Word timestamps refined with whisperX.")
+                return aligned["segments"]
+        except ImportError:
+            pass
+        except Exception as exc:
+            print(f"whisperX alignment skipped: {exc}")
+
+    if aligner in ("auto", "stable_ts"):
+        try:
+            import stable_whisper
+            if hasattr(stable_whisper, "align"):
+                print("stable-ts available for alignment.")
+        except ImportError:
+            pass
+        except Exception as exc:
+            print(f"stable-ts alignment skipped: {exc}")
+
+    return segments
+
+
+def process_video(video_path, model_name, output_folder, max_length, method="auto", language="ro", strip_fillers=False):
     """Processes one video:
         - Extracts its audio,
-        - Transcribes using Google Speech API or Whisper (based on ``method``),
+        - Transcribes using Gemini API or Whisper (based on ``method``),
+        - Optionally strips filler words,
         - Generates an SRT file and an ASS file with karaoke word highlighting.
-
-    ``method`` values:
-      - ``"google"``  – Google Speech-to-Text API (needs GOOGLE_API_KEY_1/_2 env vars)
-      - ``"whisper"`` – local Whisper model
-      - ``"auto"``    – try Google API first, fall back to Whisper (default)
     """
     base_name = os.path.basename(video_path)
     name, _ = os.path.splitext(base_name)
@@ -704,32 +875,38 @@ def process_video(video_path, model_name, output_folder, max_length, method="aut
     # ── Try Gemini API first ──────────────────────────────────────────
     if method in ("google", "auto"):
         try:
-            segments = _transcribe_gemini(audio_path, language="ro-RO")
+            segments = _transcribe_gemini(audio_path, language=language or "ro")
             used_method = "gemini"
             print(f"Gemini API returned {len(segments)} segments")
         except Exception as e:
             print(f"Gemini API failed: {e}")
             if method == "google":
-                # User explicitly requested Google/Gemini-only — raise
                 os.remove(audio_path)
                 raise RuntimeError(f"Gemini API failed and method is 'google': {e}")
-            # method == "auto" → fall through to Whisper
             print("Falling back to Whisper…")
 
     # ── Fall back to Whisper ──────────────────────────────────────────
     if not segments:
         try:
-            segments = _transcribe_whisper(audio_path, model_name)
+            segments = _transcribe_whisper(audio_path, model_name, language=language or "ro")
             used_method = "whisper"
             print(f"Whisper returned {len(segments)} segments")
         except Exception as e:
             os.remove(audio_path)
             raise RuntimeError(f"Whisper transcription also failed: {e}")
 
+    if strip_fillers and segments:
+        before_cnt = sum(len(s.get("text", "").split()) for s in segments)
+        segments = filter_filler_words(segments)
+        after_cnt = sum(len(s.get("text", "").split()) for s in segments)
+        print(f"Filler filter: {before_cnt} -> {after_cnt} words")
+
     if not segments:
         print(f"No segments were produced for {video_path}.")
         os.remove(audio_path)
         return
+
+    segments = refine_word_timestamps_with_aligner(audio_path, segments, language=language or "ro")
 
     # Generate both SRT (standard) and ASS (karaoke word-highlight)
     subdivided = subdivide_segments_with_words(segments, max_length)
@@ -739,7 +916,8 @@ def process_video(video_path, model_name, output_folder, max_length, method="aut
     print(f"Subtitles generated via {used_method}: {srt_path}, {ass_path}")
 
 
-def process_folder(input_folder, output_folder, model, max_length, method="auto", video_extensions=[".mp4", ".mov", ".mkv"]):
+def process_folder(input_folder, output_folder, model, max_length, method="auto",
+                   video_extensions=[".mp4", ".mov", ".mkv"], language="ro", strip_fillers=False):
     """Processes all video files in input_folder (with the specified extensions)
     and writes SRT + ASS files to output_folder.
     """
@@ -755,20 +933,25 @@ def process_folder(input_folder, output_folder, model, max_length, method="auto"
         return
 
     for video_file in video_files:
-        process_video(video_file, model, output_folder, max_length, method=method)
+        process_video(video_file, model, output_folder, max_length,
+                      method=method, language=language, strip_fillers=strip_fillers)
 
 
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(
-        description="Generate subtitles for a video or folder of videos using Google Speech API or Whisper."
+        description="Generate subtitles for a video or folder of videos using Gemini API or Whisper."
     )
     parser.add_argument("--input", "-i", required=True,
                         help="input video file or folder")
     parser.add_argument("--output", "-o", required=True,
                         help="output folder for generated SRT files")
     parser.add_argument("--model", default="large",
-                        help="Whisper model name (small, base, large, etc.) — used as fallback")
+                        help="Whisper model name (small, base, medium, large, turbo, etc.)")
+    parser.add_argument("--language", default="ro",
+                        help="Language code (e.g. ro, en, fr) or 'auto' for autodetect")
+    parser.add_argument("--strip-fillers", action="store_true",
+                        help="Remove filler words (e.g. 'ăă', 'ee', 'uh') using word timestamps")
     parser.add_argument("--max-length", type=int, default=22,
                         help="maximum characters per subtitle line")
     parser.add_argument("--method", default="auto",
@@ -776,9 +959,11 @@ if __name__ == "__main__":
                         help="subtitle method: google (API), whisper (local), auto (try google first)")
     args = parser.parse_args()
 
-    print(f"Subtitle method: {args.method}")
+    print(f"Subtitle method: {args.method} (lang={args.language}, model={args.model})")
 
     if os.path.isfile(args.input):
-        process_video(args.input, args.model, args.output, args.max_length, method=args.method)
+        process_video(args.input, args.model, args.output, args.max_length,
+                      method=args.method, language=args.language, strip_fillers=args.strip_fillers)
     else:
-        process_folder(args.input, args.output, args.model, args.max_length, method=args.method)
+        process_folder(args.input, args.output, args.model, args.max_length,
+                       method=args.method, language=args.language, strip_fillers=args.strip_fillers)

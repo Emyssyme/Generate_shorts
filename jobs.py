@@ -1,61 +1,179 @@
-"""In-memory job state (persisted to jobs.json), naming and cancel/delete."""
+"""In-memory job state (persisted to SQLite jobs.db), naming and cancel/delete."""
 import datetime
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import threading
 import unicodedata
 
-from config import DOWNLOADS_DIR, JOBS_FILE
+from config import DOWNLOADS_DIR, JOBS_DB, JOBS_FILE
 
 
 NON_TERMINAL_STATUSES = {
-    'running', 'starting', 'downloading', 'cutting', 'unsilencing',
+    'queued', 'running', 'starting', 'downloading', 'cutting', 'unsilencing',
     'skipping unsilence', 'cropping', 'skipping cropping', 'subtitling',
-    'skipping cutting', 'skipping subtitles',
+    'skipping cutting', 'skipping subtitles', 'rendering',
 }
 
+_event_emitter = None
 
-def load_jobs():
-    if os.path.exists(JOBS_FILE):
+
+def set_event_emitter(fn):
+    """Register a callback ``fn(event_name, job_id, payload)`` for live UI updates."""
+    global _event_emitter
+    _event_emitter = fn
+
+
+def emit_job_event(event_name, job_id, payload):
+    if _event_emitter is not None:
         try:
-            with open(JOBS_FILE, encoding='utf-8') as f:
-                return json.load(f)
-        except Exception as e:
-            print(f"warning: failed to load jobs file: {e}")
-    return {}
+            _event_emitter(event_name, job_id, payload)
+        except Exception:
+            pass
+
+
+def _connect_jobs_db(db_path=None):
+    conn = sqlite3.connect(db_path or JOBS_DB, timeout=30.0)
+    conn.execute('PRAGMA journal_mode=WAL')
+    conn.execute('''
+        CREATE TABLE IF NOT EXISTS jobs (
+            id TEXT PRIMARY KEY,
+            data TEXT NOT NULL
+        )
+    ''')
+    return conn
+
+
+def load_jobs(db_path=None, json_path=None):
+    """Load jobs from SQLite, migrating from legacy jobs.json on first run."""
+    json_path = json_path or JOBS_FILE
+    conn = _connect_jobs_db(db_path)
+    try:
+        count = conn.execute('SELECT COUNT(*) FROM jobs').fetchone()[0]
+        if count == 0 and os.path.exists(json_path):
+            try:
+                with open(json_path, encoding='utf-8') as f:
+                    legacy = json.load(f)
+                if isinstance(legacy, dict) and legacy:
+                    conn.executemany(
+                        'INSERT OR REPLACE INTO jobs (id, data) VALUES (?, ?)',
+                        [(jid, json.dumps(job, ensure_ascii=False, default=str))
+                         for jid, job in legacy.items() if isinstance(job, dict)],
+                    )
+                    conn.commit()
+            except Exception as e:
+                print(f"warning: failed to migrate jobs.json to SQLite: {e}")
+
+        rows = conn.execute('SELECT id, data FROM jobs').fetchall()
+        loaded = {}
+        for jid, raw in rows:
+            try:
+                loaded[jid] = json.loads(raw)
+            except Exception as e:
+                print(f"warning: failed to decode job {jid}: {e}")
+        return loaded
+    finally:
+        conn.close()
+
 
 def _fingerprint(job):
     return json.dumps({k: v for k, v in job.items() if k != 'updated_at'},
                       sort_keys=True, default=str)
 
 
-def save_jobs():
-    """Persist jobs to disk, stamping ``updated_at`` on every job that changed.
+def _persist_single_job(job_id, job, now=None, db_path=None):
+    conn = _connect_jobs_db(db_path)
+    try:
+        if job is None:
+            conn.execute('DELETE FROM jobs WHERE id = ?', (job_id,))
+        else:
+            conn.execute(
+                'INSERT OR REPLACE INTO jobs (id, data) VALUES (?, ?)',
+                (job_id, json.dumps(job, ensure_ascii=False, default=str)),
+            )
+        conn.commit()
+    finally:
+        conn.close()
 
-    Change detection compares a fingerprint of each job with the last saved
-    one, so edits made directly on the job dict (e.g. in the editor) count too.
-    """
+
+def save_job(job_id, db_path=None):
+    """Persist a single job row to SQLite if changed (or delete if removed)."""
     now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     try:
-        for job_id in list(_job_fingerprints):
-            if job_id not in active_jobs:
-                del _job_fingerprints[job_id]
+        job = active_jobs.get(job_id)
+        if job is None:
+            _job_fingerprints.pop(job_id, None)
+            _persist_single_job(job_id, None, db_path=db_path)
+            return
+        fp = _fingerprint(job)
+        if _job_fingerprints.get(job_id) != fp:
+            job['updated_at'] = now
+            _job_fingerprints[job_id] = fp
+            _persist_single_job(job_id, job, db_path=db_path)
+    except Exception as e:
+        print(f"warning: failed to save job {job_id}: {e}")
+
+
+def save_jobs(db_path=None):
+    """Persist only changed/removed jobs to SQLite, stamping ``updated_at``."""
+    now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    try:
+        deleted = [jid for jid in list(_job_fingerprints) if jid not in active_jobs]
+        to_upsert = []
         for job_id, job in list(active_jobs.items()):
             fp = _fingerprint(job)
             if _job_fingerprints.get(job_id) != fp:
                 job['updated_at'] = now
                 _job_fingerprints[job_id] = fp
-        with open(JOBS_FILE, 'w', encoding='utf-8') as f:
-            json.dump(active_jobs, f, ensure_ascii=False, indent=2)
+                to_upsert.append((job_id, json.dumps(job, ensure_ascii=False, default=str)))
+
+        if not deleted and not to_upsert:
+            return
+
+        conn = _connect_jobs_db(db_path)
+        try:
+            for jid in deleted:
+                _job_fingerprints.pop(jid, None)
+                conn.execute('DELETE FROM jobs WHERE id = ?', (jid,))
+            if to_upsert:
+                conn.executemany('INSERT OR REPLACE INTO jobs (id, data) VALUES (?, ?)', to_upsert)
+            conn.commit()
+        finally:
+            conn.close()
     except Exception as e:
-        print(f"warning: failed to save jobs file: {e}")
+        print(f"warning: failed to save jobs db: {e}")
+
+
+def mark_interrupted_jobs(jobs_dict):
+    """Mark any jobs left in a non-terminal status as ``interrupted``."""
+    changed = False
+    for job in jobs_dict.values():
+        if not isinstance(job, dict):
+            continue
+        if job.get('status') in NON_TERMINAL_STATUSES:
+            prev_status = job.get('status')
+            job['status'] = 'interrupted'
+            job.setdefault('log', []).append(
+                f'job interrupted by server restart (was: {prev_status})'
+            )
+            changed = True
+        if job.get('render_status') == 'rendering':
+            job['render_status'] = 'interrupted'
+            job['render_error'] = 'Render interrupted by server restart'
+            job.setdefault('log', []).append('editor render interrupted by server restart')
+            changed = True
+    return changed
+
 
 active_jobs = load_jobs()
+_had_interrupted = mark_interrupted_jobs(active_jobs)
 # fingerprints of the jobs as loaded: untouched legacy jobs keep their dates
 _job_fingerprints = {jid: _fingerprint(j) for jid, j in active_jobs.items()}
-jobs_lock = threading.Lock()  # Thread-safe access to active_jobs
+jobs_lock = threading.RLock()  # Thread-safe reentrant access to active_jobs
+if _had_interrupted:
+    save_jobs()
 
 # ── Cancel support ────────────────────────────────────────────────────
 # Each job can be cancelled via the /cancel-job/<job_id> endpoint.
@@ -68,31 +186,34 @@ _active_subprocesses: dict[str, subprocess.Popen] = {}
 
 
 def update_job(job_id, status=None, log=None, **kwargs):
-    """Mutate the job dictionary stored in ``active_jobs``.
-
-    * ``status`` (optional) replaces the current status string.
-    * ``log`` (optional) appends a line to a list stored under ``log`` and
-      echoes it to the server console so that developers can follow progress
-      without opening the web UI.
-
-    The previous implementation replaced the whole dictionary every time,
-    which made it impossible to keep information such as the generated video
-    name while updating status.  This helper merges fields instead.
-    """
+    """Mutate the job dictionary stored in ``active_jobs`` and persist that row."""
     with jobs_lock:
         job = active_jobs.setdefault(job_id, {})
         if status is not None:
             job['status'] = status
         if log is not None:
             job.setdefault('log', []).append(log)
-            # also print to console for visibility
             try:
                 print(f"[job {job_id}] {log}")
             except Exception:
                 pass
         job.update(kwargs)
-        # persist immediately
-        save_jobs()
+        save_job(job_id)
+        snapshot = {
+            'job_id': job_id,
+            'status': job.get('status'),
+            'cancellable': job.get('status', '') in NON_TERMINAL_STATUSES,
+            'video': job.get('video'),
+            'srt': job.get('srt'),
+            'ass': job.get('ass'),
+            'msg': job.get('msg'),
+            'render_status': job.get('render_status'),
+            'render_progress': job.get('render_progress'),
+            'render_error': job.get('render_error'),
+            'render_preview': job.get('render_preview'),
+            'log': (job.get('log') or [])[-20:],
+        }
+    emit_job_event('job_update', job_id, snapshot)
 
 
 def make_project_name(label, when=None):
@@ -118,43 +239,67 @@ def fetch_youtube_title(url):
 
 
 def request_cancel(job_id):
-    """Cancel a running job.
+    """Cancel a running job or editor render.
 
-    Sets the threading.Event that the pipeline checks between major steps and
-    kills any active subprocess (e.g. subtitle generation) tied to the job.
+    Sets the threading.Event that the pipeline/render checks and kills any
+    active subprocess (e.g. subtitle generation or ffmpeg render) tied to it.
     """
-    cancel_evt = job_cancel_events.get(job_id)
-    if cancel_evt:
-        cancel_evt.set()
+    for key in (job_id, f"render:{job_id}"):
+        cancel_evt = job_cancel_events.get(key)
+        if cancel_evt:
+            cancel_evt.set()
 
-    proc = _active_subprocesses.pop(job_id, None)
-    if proc and proc.poll() is None:
-        try:
-            proc.kill()
-            proc.wait(timeout=5)
-        except Exception:
-            pass
+        proc = _active_subprocesses.pop(key, None)
+        if proc and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
 
+    snapshot = None
     with jobs_lock:
         if job_id in active_jobs:
-            active_jobs[job_id]['status'] = 'cancelled'
-            active_jobs[job_id].setdefault('log', []).append('job cancelled by user')
-            save_jobs()
+            job = active_jobs[job_id]
+            if job.get('render_status') == 'rendering' and job.get('status') not in NON_TERMINAL_STATUSES:
+                job['render_status'] = 'cancelled'
+                job['render_error'] = 'Render cancelled by user'
+                job.setdefault('log', []).append('render cancelled by user')
+            else:
+                job['status'] = 'cancelled'
+                job.setdefault('log', []).append('job cancelled by user')
+            save_job(job_id)
+            snapshot = {
+                'job_id': job_id,
+                'status': job.get('status'),
+                'cancellable': False,
+                'video': job.get('video'),
+                'srt': job.get('srt'),
+                'ass': job.get('ass'),
+                'msg': job.get('msg'),
+                'render_status': job.get('render_status'),
+                'render_progress': job.get('render_progress'),
+                'render_error': job.get('render_error'),
+                'render_preview': job.get('render_preview'),
+                'log': (job.get('log') or [])[-20:],
+            }
+    if snapshot is not None:
+        emit_job_event('job_update', job_id, snapshot)
 
 
 def remove_job(job_id):
     """Delete a job and its files. Returns False if the job doesn't exist."""
     with jobs_lock:
         job = active_jobs.pop(job_id, None)
-    if not job:
-        return False
+        if not job:
+            return False
+        save_job(job_id)
     for key in ('video', 'srt', 'ass'):
         if job.get(key):
             try:
                 os.remove(os.path.join(DOWNLOADS_DIR, job[key]))
             except Exception:
                 pass
-    save_jobs()
     return True
 
 

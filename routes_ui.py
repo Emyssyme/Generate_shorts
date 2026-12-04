@@ -14,8 +14,8 @@ from db import delete_template, get_all_templates, get_template, save_template
 from ffmpeg_utils import is_h264, transcode_to_h264
 from font_manager import FONT_LIBRARY, download_font_by_name, refresh_font_map
 from gpu import select_auto_gpu_encoder
-from jobs import group_projects, NON_TERMINAL_STATUSES, active_jobs, jobs_lock, remove_job, request_cancel
-from pipeline import detect_faces_in_video, submit_job
+from jobs import group_projects, NON_TERMINAL_STATUSES, active_jobs, jobs_lock, remove_job, request_cancel, save_job
+from pipeline import detect_faces_in_video, new_job_id, submit_job
 
 
 @login_required
@@ -34,6 +34,9 @@ def video_cut():
                 skip_subtitles=form.get('skip_subtitles') == 'on',
                 subtitle_method=form.get('subtitle_method', 'auto').strip(),
                 gemini_user_key=form.get('gemini_user_key', '').strip(),
+                language=form.get('language', 'ro').strip(),
+                whisper_model=form.get('whisper_model', 'large').strip(),
+                strip_fillers=form.get('strip_fillers') == 'on',
             )
         except ValueError as exc:
             flash(str(exc), 'danger')
@@ -66,11 +69,13 @@ def api_detect_faces(job_id):
     The detection runs on the current (possibly cropped) video file.
     Use this to decide whether to toggle skip_cropping for future runs.
     """
-    job = active_jobs.get(job_id)
-    if not job or 'video' not in job:
+    with jobs_lock:
+        job = active_jobs.get(job_id)
+        video_name = job.get('video') if job else None
+    if not video_name:
         return json.dumps({'ok': False, 'error': 'Job not found or no video yet'}), 404
 
-    video_path = os.path.join(DOWNLOADS_DIR, job['video'])
+    video_path = os.path.join(DOWNLOADS_DIR, video_name)
     if not os.path.exists(video_path):
         return json.dumps({'ok': False, 'error': 'Video file not found on disk'}), 404
 
@@ -168,16 +173,128 @@ def index():
     return redirect(url_for('login'))
 
 
+PUBLISH_STAGES = ('draft', 'in_review', 'ready_to_publish')
+
+
 @login_required
 def list_projects():
-    # show simple table of all jobs with edit/delete links
-    with jobs_lock:
-        projects = dict(active_jobs)  # Thread-safe snapshot
     sort = request.args.get('sort', 'created')
     if sort not in ('created', 'updated'):
         sort = 'created'
-    return render_template('projects.html', groups=group_projects(sort),
-                           sort=sort, total=len(projects), jobs=projects)
+    q = (request.args.get('q') or '').strip().lower()
+    status_filter = (request.args.get('status') or '').strip().lower()
+    stage_filter = (request.args.get('stage') or '').strip().lower()
+
+    groups = group_projects(sort)
+    if q or status_filter or stage_filter:
+        filtered_groups = []
+        for g in groups:
+            items = []
+            for r in g['items']:
+                st = (r['job'].get('status') or '').lower()
+                stg = (r['job'].get('publish_stage') or 'draft').lower()
+                if status_filter and st != status_filter:
+                    continue
+                if stage_filter and stg != stage_filter:
+                    continue
+                if q and q not in (r['name'] or '').lower() and q not in (r['id'] or '').lower():
+                    continue
+                items.append(r)
+            if items:
+                filtered_groups.append({'day': g['day'], 'label': g['label'], 'items': items})
+        groups = filtered_groups
+
+    total_shown = sum(len(g['items']) for g in groups)
+    return render_template('projects.html', groups=groups, sort=sort,
+                           q=request.args.get('q', ''), status_filter=status_filter,
+                           stage_filter=stage_filter, total=total_shown)
+
+
+@login_required
+def set_project_stage(job_id):
+    """Update a project's publish stage (draft | in_review | ready_to_publish)."""
+    data = request.get_json(silent=True) if request.is_json else request.form
+    stage = ((data or {}).get('stage') or '').strip().lower()
+    if stage not in PUBLISH_STAGES:
+        if request.is_json or request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+            return json.dumps({'ok': False, 'error': 'Invalid publish stage'}), 400, {'Content-Type': 'application/json'}
+        flash('Invalid publish stage', 'warning')
+        return redirect(url_for('list_projects'))
+
+    with jobs_lock:
+        job = active_jobs.get(job_id)
+        if not job:
+            if request.is_json or request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+                return json.dumps({'ok': False, 'error': 'Project not found'}), 404, {'Content-Type': 'application/json'}
+            flash(f'Project {job_id} not found', 'warning')
+            return redirect(url_for('list_projects'))
+        job['publish_stage'] = stage
+        save_job(job_id)
+
+    if request.is_json or request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+        return json.dumps({'ok': True, 'job_id': job_id, 'publish_stage': stage}), 200, {'Content-Type': 'application/json'}
+    flash('Project stage updated', 'success')
+    return redirect(url_for('list_projects'))
+
+
+@login_required
+def rename_project(job_id):
+    new_name = (request.form.get('name') or '').strip()
+    if not new_name:
+        flash('Project name cannot be empty', 'warning')
+        return redirect(url_for('list_projects'))
+    with jobs_lock:
+        job = active_jobs.get(job_id)
+        if not job:
+            flash(f'Project {job_id} not found', 'warning')
+            return redirect(url_for('list_projects'))
+        job['name'] = new_name[:80]
+        save_job(job_id)
+    flash('Project renamed', 'success')
+    return redirect(url_for('list_projects'))
+
+
+@login_required
+def duplicate_project(job_id):
+    import shutil
+    with jobs_lock:
+        src = active_jobs.get(job_id)
+        if not src:
+            flash(f'Project {job_id} not found', 'warning')
+            return redirect(url_for('list_projects'))
+        src_copy = dict(src)
+
+    new_id = new_job_id()
+    dup = dict(src_copy)
+    dup['name'] = (src_copy.get('name') or job_id) + '_copy'
+    dup['created_at'] = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    dup['render_status'] = 'idle'
+    dup['render_progress'] = 0
+    dup['log'] = [f'duplicated from {job_id}']
+    for key in ('video', 'base_video', 'srt', 'ass'):
+        fname = src_copy.get(key)
+        if fname:
+            src_p = os.path.join(DOWNLOADS_DIR, fname)
+            if os.path.isfile(src_p):
+                new_fname = f"dup_{new_id}_{fname}"
+                shutil.copy2(src_p, os.path.join(DOWNLOADS_DIR, new_fname))
+                dup[key] = new_fname
+                if key == 'video' and src_copy.get('base_video') == fname:
+                    dup['base_video'] = new_fname
+
+    with jobs_lock:
+        active_jobs[new_id] = dup
+        save_job(new_id)
+    flash(f'Project duplicated as {new_id}', 'success')
+    return redirect(url_for('list_projects'))
+
+
+@login_required
+def bulk_delete_projects():
+    ids = request.form.getlist('job_ids')
+    deleted = sum(1 for jid in ids if remove_job(jid))
+    flash(f'Deleted {deleted} project(s)', 'info' if deleted else 'warning')
+    return redirect(url_for('list_projects'))
 
 
 @login_required
@@ -236,7 +353,7 @@ def api_system_info():
     subtitle_info = {
         'gemini_available': len(gemini_env_keys) > 0,
         'gemini_keys_configured': len(gemini_env_keys),
-        'has_hardcoded_fallback': True,   # _generate_subtitles.py always has fallback keys
+        'has_hardcoded_fallback': False,
         'whisper_available': True,
         'default_method': 'google' if gemini_env_keys else 'auto',
     }
@@ -306,6 +423,15 @@ def api_download_font(name):
     return json.dumps({'ok': False, 'error': 'Download failed'}), 500
 
 
+def health_check():
+    """Lightweight healthcheck endpoint."""
+    import shutil
+    return json.dumps({
+        'ok': shutil.which('ffmpeg') is not None,
+        'status': 'healthy',
+    }), 200, {'Content-Type': 'application/json'}
+
+
 def register(app):
     """Attach the routes to ``app`` (endpoint names = function names)."""
     app.add_url_rule('/video-cut', methods=['GET', 'POST'], view_func=video_cut)
@@ -318,11 +444,16 @@ def register(app):
     app.add_url_rule('/fonts/<path:filename>', view_func=serve_font)
     app.add_url_rule('/', view_func=index)
     app.add_url_rule('/projects', view_func=list_projects)
+    app.add_url_rule('/projects/<job_id>/stage', methods=['POST'], view_func=set_project_stage)
     app.add_url_rule('/delete_project/<job_id>', methods=['POST'], view_func=delete_project)
+    app.add_url_rule('/rename_project/<job_id>', methods=['POST'], view_func=rename_project)
+    app.add_url_rule('/duplicate_project/<job_id>', methods=['POST'], view_func=duplicate_project)
+    app.add_url_rule('/projects/bulk-delete', methods=['POST'], view_func=bulk_delete_projects)
     app.add_url_rule('/api/system-info', view_func=api_system_info)
     app.add_url_rule('/api/templates', methods=['GET'], view_func=api_list_templates)
     app.add_url_rule('/api/templates/save', methods=['POST'], view_func=api_save_template)
     app.add_url_rule('/api/templates/load/<name>', methods=['GET'], view_func=api_load_template)
     app.add_url_rule('/api/templates/delete/<name>', methods=['DELETE'], view_func=api_delete_template)
     app.add_url_rule('/api/fonts/library', methods=['GET'], view_func=api_font_library)
+    app.add_url_rule('/health', methods=['GET'], view_func=health_check)
     app.add_url_rule('/api/fonts/download/<name>', methods=['POST'], view_func=api_download_font)

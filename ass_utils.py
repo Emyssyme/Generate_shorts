@@ -77,35 +77,42 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         if seg_duration <= 0:
             continue
 
-        # Join all text lines, split into words
-        full_text = " ".join(parts[2:])
-        full_text = re.sub(r"\s+", " ", full_text).strip()
-        if not full_text:
+        # Preserve explicit line breaks within each SRT entry
+        raw_lines = [re.sub(r"\s+", " ", ln).strip() for ln in parts[2:] if ln.strip()]
+        if not raw_lines:
             continue
-        words = full_text.split()
-        word_count = len(words)
+        line_words = [ln.split() for ln in raw_lines]
+        line_words = [lw for lw in line_words if lw]
+        if not line_words:
+            continue
+        word_count = sum(len(lw) for lw in line_words)
         word_duration = seg_duration / word_count
 
         # Generate one Dialogue event per word with proportional timing
-        for wi, current_word in enumerate(words):
+        for wi in range(word_count):
             ev_start = seg_start + wi * word_duration
             ev_end = seg_start + (wi + 1) * word_duration
             if ev_end - ev_start < 0.02:
                 continue
 
-            # Build the line with highlight on the current word
-            word_parts = []
-            for wj, w_text in enumerate(words):
-                if wj == wi:
-                    word_parts.append(
-                        f"{{\\3c&H##HLBG##&\\bord##BORD##\\1c&H##HLFG##&}}"
-                        f"{w_text}"
-                        f"{{\\r}}"
-                    )
-                else:
-                    word_parts.append(w_text)
+            # Build multi-line text with highlight on the current word
+            rendered_lines = []
+            global_idx = 0
+            for lw in line_words:
+                word_parts = []
+                for w_text in lw:
+                    if global_idx == wi:
+                        word_parts.append(
+                            f"{{\\3c&H##HLBG##&\\3a&H##HLALPHA##&\\bord##BORD##\\1c&H##HLFG##&}}"
+                            f"{w_text}"
+                            f"{{\\r}}"
+                        )
+                    else:
+                        word_parts.append(w_text)
+                    global_idx += 1
+                rendered_lines.append(" ".join(word_parts))
 
-            line_text = " ".join(word_parts)
+            line_text = "\\N".join(rendered_lines)
             lines_out.append(
                 f"Dialogue: 0,{_ass_ts(ev_start)},{_ass_ts(ev_end)},"
                 f"Default,,0,0,0,,{line_text}")
@@ -113,6 +120,134 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     content = "\n".join(lines_out) + "\n"
     with open(ass_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(content)
+
+
+def _apply_word_spacing_to_ass_text(text: str, word_spacing: float, letter_spacing: float) -> str:
+    """Replace inter-word spaces outside ASS override tags with spaced gaps."""
+    if not word_spacing:
+        return text
+    space_tag = f"{{\\fsp{letter_spacing + word_spacing:g}}} {{\\fsp{letter_spacing:g}}}"
+    out = []
+    in_tag = False
+    for ch in text:
+        if ch == '{':
+            in_tag = True
+            out.append(ch)
+        elif ch == '}':
+            in_tag = False
+            out.append(ch)
+        elif ch == ' ' and not in_tag:
+            out.append(space_tag)
+        else:
+            out.append(ch)
+    return ''.join(out)
+
+
+_SPEAKER_PALETTE_BBGGRR = ('00FFFF', 'FF99FF', '80FF80', 'FFFF80')
+
+_EMOJI_KEYWORDS = (
+    (('hristos', 'dumnezeu', 'domn', 'rugăciune', 'credinț', 'biblie', 'biseric', 'god', 'pray'), '🙏'),
+    (('telefon', 'ecran', 'screen', 'phone', 'app'), '📱'),
+    (('foc', 'putere', 'flacăra', 'fire', 'power'), '🔥'),
+    (('inim', 'iubir', 'dragoste', 'love', 'heart'), '❤️'),
+    (('timp', 'minut', 'ceas', 'oră', 'time', 'minute'), '⏳'),
+    (('capcan', 'atenție', 'pericol', 'ispit', 'warning', 'trap'), '⚠️'),
+    (('bani', 'bogat', 'cost', 'money', 'rich'), '💰'),
+    (('cheie', 'secret', 'răspuns', 'key', 'truth'), '🔑'),
+    (('copil', 'famili', 'casă', 'child', 'family'), '🏡'),
+)
+
+
+def _pick_emoji_for_text(text: str) -> str:
+    low = re.sub(r'\{[^}]*\}', '', text or '').lower()
+    for keywords, emoji in _EMOJI_KEYWORDS:
+        if any(k in low for k in keywords):
+            return emoji
+    return ''
+
+
+def patch_ass_for_render(
+    ass_content: str,
+    *,
+    hl_hex: str,
+    hl_fg: str,
+    hl_alpha: str,
+    border_px: str,
+    word_spacing: float = 0.0,
+    letter_spacing: float = 0.0,
+    line_spacing: int = 0,
+    font_size: int = 48,
+    margin_v: int = 30,
+    video_width: int = 1080,
+    video_height: int = 1920,
+    style_preset: str = 'default',
+) -> str:
+    """Patch ASS placeholders and apply opacity, spacing, and optional style presets."""
+    has_alpha_placeholder = '##HLALPHA##' in ass_content
+    patched = (
+        ass_content
+        .replace('##HLBG##', hl_hex)
+        .replace('##HLFG##', hl_fg)
+        .replace('##BORD##', str(border_px))
+    )
+    if has_alpha_placeholder:
+        patched = patched.replace('##HLALPHA##', hl_alpha)
+    else:
+        patched = patched.replace(
+            f'\\3c&H{hl_hex}&',
+            f'\\3c&H{hl_hex}&\\3a&H{hl_alpha}&',
+        )
+
+    patched = re.sub(r'^PlayResX:\s*\d+', f'PlayResX: {int(video_width)}', patched, flags=re.MULTILINE)
+    patched = re.sub(r'^PlayResY:\s*\d+', f'PlayResY: {int(video_height)}', patched, flags=re.MULTILINE)
+
+    preset = (style_preset or 'default').strip().lower()
+    if not word_spacing and not line_spacing and preset == 'default':
+        return patched
+
+    out_lines = []
+    lh = font_size * 1.2 + line_spacing
+    cx = int(video_width) // 2
+    speaker_idx = 0
+    prev_plain = None
+
+    for line in patched.splitlines():
+        if line.startswith('Dialogue:'):
+            parts = line.split(',', 9)
+            if len(parts) == 10:
+                prefix = ','.join(parts[:9]) + ','
+                text = parts[9]
+                plain_text = re.sub(r'\{[^}]*\}', '', text).strip()
+
+                if preset == 'speaker_colors':
+                    if prev_plain is not None and plain_text != prev_plain:
+                        if re.match(r'^(-|\[\w+\]|Speaker\s*\d+:)', plain_text, re.I):
+                            speaker_idx = (speaker_idx + 1) % len(_SPEAKER_PALETTE_BBGGRR)
+                    prev_plain = plain_text
+                    spk_hex = _SPEAKER_PALETTE_BBGGRR[speaker_idx]
+                    text = text.replace(f'\\3c&H{hl_hex}&', f'\\3c&H{spk_hex}&')
+
+                if preset == 'emoji':
+                    emoji = _pick_emoji_for_text(plain_text)
+                    if emoji and emoji not in text:
+                        text = f"{text} {emoji}"
+
+                pop_tag = '{\\fscx85\\fscy85\\t(0,80,\\fscx105\\fscy105)\\t(80,150,\\fscx100\\fscy100)}' if preset == 'pop_in' else ''
+
+                if line_spacing and '\\N' in text:
+                    sub_lines = text.split('\\N')
+                    for li, sub_line in enumerate(sub_lines):
+                        y = int(round(video_height - margin_v - (len(sub_lines) - 1 - li) * lh))
+                        styled = _apply_word_spacing_to_ass_text(sub_line, word_spacing, letter_spacing)
+                        out_lines.append(f"{prefix}{pop_tag}{{\\an2\\pos({cx},{y})}}{styled}")
+                    continue
+                styled = _apply_word_spacing_to_ass_text(text, word_spacing, letter_spacing)
+                out_lines.append(f"{prefix}{pop_tag}{styled}")
+                continue
+        out_lines.append(line)
+
+    trailing = '\n' if patched.endswith('\n') else ''
+    return '\n'.join(out_lines) + trailing
 
 
 def title_to_ass(title_text, ass_path, font_name, font_size, color, stroke_color,

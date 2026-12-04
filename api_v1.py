@@ -11,9 +11,11 @@ from functools import wraps
 from flask import Blueprint, jsonify, request, send_from_directory, url_for
 
 from config import API_TOKEN, DOWNLOADS_DIR
+from db import get_template
 from jobs import (NON_TERMINAL_STATUSES, active_jobs, jobs_lock, project_dates,
-                  remove_job, request_cancel)
+                  remove_job, request_cancel, save_job)
 from pipeline import submit_job
+from routes_editor import trigger_render_from_job
 
 bp = Blueprint('api_v1', __name__, url_prefix='/api/v1')
 
@@ -67,7 +69,11 @@ def _summary(project_id, job, log_lines=0):
         'created_at': created.strftime(fmt) if created else None,
         'updated_at': updated.strftime(fmt) if updated else None,
         'status': job.get('status'),
+        'publish_stage': job.get('publish_stage', 'draft'),
         'cancellable': job.get('status', '') in NON_TERMINAL_STATUSES,
+        'render_status': job.get('render_status', 'idle'),
+        'render_progress': job.get('render_progress', 0),
+        'render_error': job.get('render_error') or None,
         'error': job.get('msg') if job.get('status') == 'error' else None,
         'video': job.get('video'),
         'srt': job.get('srt'),
@@ -120,6 +126,10 @@ def create_project():
             skip_subtitles=_as_bool(data.get('skip_subtitles')),
             subtitle_method=str(field('subtitle_method', 'auto')),
             gemini_user_key=str(field('gemini_api_key', '')),
+            language=str(field('language', 'ro')),
+            whisper_model=str(field('whisper_model', 'large')),
+            strip_fillers=_as_bool(data.get('strip_fillers')),
+            webhook_url=field('webhook_url'),
         )
     except ValueError as exc:
         return _error(str(exc), 400)
@@ -184,6 +194,92 @@ def delete_project(project_id):
     if not remove_job(project_id):
         return _error('project not found', 404)
     return jsonify({'ok': True, 'id': project_id})
+
+
+@bp.get('/health')
+def health():
+    """Unauthenticated healthcheck for Docker/systemd/monitoring."""
+    import shutil
+    with jobs_lock:
+        total = len(active_jobs)
+    ffmpeg_ok = shutil.which('ffmpeg') is not None
+    ytdlp_ok = shutil.which('yt-dlp') is not None
+    ok = ffmpeg_ok
+    return jsonify({
+        'ok': ok,
+        'status': 'healthy' if ok else 'degraded',
+        'ffmpeg': ffmpeg_ok,
+        'yt_dlp': ytdlp_ok,
+        'projects': total,
+    }), (200 if ok else 503)
+
+
+@bp.post('/projects/<project_id>/stage')
+@require_token
+def set_stage(project_id):
+    """Set project publish stage (draft | in_review | ready_to_publish)."""
+    data = request.get_json(silent=True) or {}
+    stage = (data.get('stage') or '').strip().lower()
+    if stage not in ('draft', 'in_review', 'ready_to_publish'):
+        return _error('stage must be draft, in_review, or ready_to_publish', 400)
+    with jobs_lock:
+        job = active_jobs.get(project_id)
+        if job is None:
+            return _error('project not found', 404)
+        job['publish_stage'] = stage
+        save_job(project_id)
+    return jsonify({'ok': True, 'id': project_id, 'publish_stage': stage})
+
+
+@bp.post('/projects/<project_id>/preset')
+@require_token
+def apply_preset(project_id):
+    """Apply a saved editor template/preset to an existing project."""
+    data = request.get_json(silent=True) or {}
+    preset_name = (data.get('preset') or data.get('name') or '').strip()
+    if not preset_name:
+        return _error('preset name is required', 400)
+    cfg = get_template(preset_name)
+    if cfg is None:
+        return _error(f"preset '{preset_name}' not found", 404)
+
+    with jobs_lock:
+        job = active_jobs.get(project_id)
+        if job is None:
+            return _error('project not found', 404)
+        for k, v in cfg.items():
+            job[k] = v
+        save_job(project_id)
+    return jsonify({'ok': True, 'id': project_id, 'preset': preset_name})
+
+
+@bp.post('/projects/<project_id>/render')
+@require_token
+def render_project(project_id):
+    """Start background editor rendering for a project (optionally applying a preset)."""
+    data = request.get_json(silent=True) or {}
+    preset_name = (data.get('preset') or '').strip()
+    if preset_name:
+        cfg = get_template(preset_name)
+        if cfg is None:
+            return _error(f"preset '{preset_name}' not found", 404)
+        with jobs_lock:
+            job = active_jobs.get(project_id)
+            if job is None:
+                return _error('project not found', 404)
+            for k, v in cfg.items():
+                job[k] = v
+            save_job(project_id)
+    elif _snapshot(project_id) is None:
+        return _error('project not found', 404)
+
+    preview = _as_bool(data.get('preview'))
+    webhook_url = (data.get('webhook_url') or '').strip() or None
+    ok, msg = trigger_render_from_job(project_id, preview_mode=preview, webhook_url=webhook_url)
+    if not ok:
+        status_code = 409 if 'progress' in msg else 400
+        return _error(msg, status_code)
+    return jsonify({'ok': True, 'id': project_id, 'status': 'rendering', 'preview': preview}), 202
 
 
 @bp.get('/projects/<project_id>/files/<kind>')

@@ -1,27 +1,89 @@
 {% extends "base.html" %}
 {% block content %}
 {% set th = "color:var(--text-muted);font-size:.78rem;text-transform:uppercase;letter-spacing:.05em;" %}
-<div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-4">
+<style>
+  .project-name-link {
+    color: var(--text);
+    text-decoration: none;
+    font-weight: 600;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .project-name-link:hover {
+    color: var(--accent);
+    text-decoration: underline;
+  }
+  .stage-select {
+    font-size: 0.75rem;
+    font-weight: 600;
+    padding: 2px 24px 2px 8px;
+    border-radius: 6px;
+    width: auto;
+    min-width: 132px;
+  }
+  .stage-select.stage-draft { border-color: var(--border); color: var(--text-muted); }
+  .stage-select.stage-in_review { border-color: #d29922; color: #e3b341; }
+  .stage-select.stage-ready_to_publish { border-color: var(--accent2); color: var(--accent2); }
+  .mobile-project-card {
+    border-bottom: 1px solid var(--border);
+    padding: 12px 14px;
+  }
+  .mobile-project-card:last-child { border-bottom: none; }
+</style>
+
+<div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
   <div>
     <h4 class="fw-bold mb-1"><i class="bi bi-folder2"></i> Projects</h4>
     <small class="text-muted">{{ total }} project(s)</small>
   </div>
-  <div class="d-flex align-items-center gap-2">
+  <div class="d-flex align-items-center gap-2 flex-wrap">
+    <form method="get" action="{{ url_for('list_projects') }}" class="d-flex align-items-center gap-2 flex-wrap">
+      <input type="hidden" name="sort" value="{{ sort }}">
+      <input type="search" name="q" value="{{ q or '' }}" class="form-control form-control-sm" placeholder="Search name or ID..." style="width:170px;">
+      <select name="status" class="form-select form-select-sm" style="width:130px;" onchange="this.form.submit()">
+        <option value="" {% if not status_filter %}selected{% endif %}>All statuses</option>
+        <option value="completed" {% if status_filter == 'completed' %}selected{% endif %}>Completed</option>
+        <option value="error" {% if status_filter == 'error' %}selected{% endif %}>Error</option>
+        <option value="interrupted" {% if status_filter == 'interrupted' %}selected{% endif %}>Interrupted</option>
+        <option value="cancelled" {% if status_filter == 'cancelled' %}selected{% endif %}>Cancelled</option>
+        <option value="queued" {% if status_filter == 'queued' %}selected{% endif %}>Queued</option>
+      </select>
+      <select name="stage" class="form-select form-select-sm" style="width:150px;" onchange="this.form.submit()">
+        <option value="" {% if not stage_filter %}selected{% endif %}>All stages</option>
+        <option value="draft" {% if stage_filter == 'draft' %}selected{% endif %}>Draft</option>
+        <option value="in_review" {% if stage_filter == 'in_review' %}selected{% endif %}>In Review</option>
+        <option value="ready_to_publish" {% if stage_filter == 'ready_to_publish' %}selected{% endif %}>Ready to Publish</option>
+      </select>
+      <button type="submit" class="btn btn-sm btn-outline-secondary"><i class="bi bi-search"></i></button>
+    </form>
     <div class="btn-group btn-sm" role="group" aria-label="Group by">
-      <a href="{{ url_for('list_projects', sort='created') }}"
+      <a href="{{ url_for('list_projects', sort='created', q=q, status=status_filter, stage=stage_filter) }}"
          class="btn btn-sm {{ 'btn-primary' if sort == 'created' else 'btn-outline-secondary' }}">
         <i class="bi bi-calendar-plus"></i> By created
       </a>
-      <a href="{{ url_for('list_projects', sort='updated') }}"
+      <a href="{{ url_for('list_projects', sort='updated', q=q, status=status_filter, stage=stage_filter) }}"
          class="btn btn-sm {{ 'btn-primary' if sort == 'updated' else 'btn-outline-secondary' }}">
         <i class="bi bi-clock-history"></i> By last modified
       </a>
     </div>
-    <a href="{{ url_for('video_cut') }}" class="btn btn-primary">
+    <a href="{{ url_for('video_cut') }}" class="btn btn-primary btn-sm">
       <i class="bi bi-plus-circle"></i> New Clip
     </a>
   </div>
 </div>
+
+{% if groups %}
+<form id="bulkDeleteForm" method="post" action="{{ url_for('bulk_delete_projects') }}" class="mb-2">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <button type="submit" id="bulkDeleteBtn" class="btn btn-sm btn-outline-danger d-none" onclick="return confirm('Delete selected projects?');">
+    <i class="bi bi-trash"></i> Delete Selected (<span id="selectedCount">0</span>)
+  </button>
+</form>
+{% endif %}
 
 {% if groups %}
   {% for g in groups %}
@@ -30,12 +92,15 @@
     <span class="ms-1" style="text-transform:none;letter-spacing:0;">· {{ g['items']|length }}</span>
   </div>
   <div class="card">
-    <div class="table-responsive">
+    <!-- Desktop table -->
+    <div class="table-responsive d-none d-md-block">
       <table class="table table-borderless mb-0 align-middle">
         <thead>
           <tr style="border-bottom:1px solid var(--border);">
+            <th style="width:28px;"><input type="checkbox" class="form-check-input select-group-cb"></th>
             <th style="{{ th }}">Project</th>
             <th style="{{ th }}">Status</th>
+            <th style="{{ th }}">Stage</th>
             <th style="{{ th }}">Created</th>
             <th style="{{ th }}">Last modified</th>
             <th style="{{ th }}">Video</th>
@@ -46,21 +111,39 @@
         <tbody>
           {% for r in g['items'] %}
           {% set job = r.job %}
+          {% set stage = job.publish_stage or 'draft' %}
           <tr style="border-bottom:1px solid var(--border);">
-            <td style="max-width:320px;word-break:break-word;">
-              <div class="fw-semibold">{{ r.name }}</div>
-              {% if r.name != r.id %}<code style="font-size:.75rem;">{{ r.id }}</code>{% endif %}
+            <td><input type="checkbox" class="form-check-input project-cb" name="job_ids" value="{{ r.id }}" form="bulkDeleteForm"></td>
+            <td style="max-width:340px;">
+              <a href="{{ url_for('editor', job_id=r.id) }}" class="project-name-link" title="{{ r.name }}">
+                {{ r.name.replace('_', ' ') }}
+              </a>
+              {% if r.name != r.id %}<code style="font-size:.72rem;">{{ r.id }}</code>{% endif %}
             </td>
             <td>
               {% if job.status == 'completed' %}
                 <span class="badge" style="background:var(--accent2);">Done</span>
+              {% elif job.status == 'queued' %}
+                <span class="badge bg-info text-dark">Queued</span>
+              {% elif job.status == 'rendering' %}
+                <span class="badge bg-primary">Rendering</span>
               {% elif job.status == 'error' %}
                 <span class="badge" style="background:var(--danger);">Error</span>
               {% elif job.status == 'cancelled' %}
                 <span class="badge bg-secondary">Cancelled</span>
+              {% elif job.status == 'interrupted' %}
+                <span class="badge bg-warning text-dark">Interrupted</span>
               {% else %}
                 <span class="badge" style="background:var(--accent);">{{ job.status }}</span>
               {% endif %}
+            </td>
+            <td>
+              <select class="form-select form-select-sm stage-select stage-{{ stage }}"
+                      onchange="updateProjectStage('{{ r.id }}', this)">
+                <option value="draft" {% if stage == 'draft' %}selected{% endif %}>Draft</option>
+                <option value="in_review" {% if stage == 'in_review' %}selected{% endif %}>In Review</option>
+                <option value="ready_to_publish" {% if stage == 'ready_to_publish' %}selected{% endif %}>Ready to Publish</option>
+              </select>
             </td>
             <td class="text-nowrap small">
               {% if r.created %}{{ r.created.strftime('%d.%m.%Y') }} <span class="text-muted">{{ r.created.strftime('%H:%M') }}</span>
@@ -82,11 +165,22 @@
             </td>
             <td>
               <div class="d-flex gap-1">
-                <a href="{{ url_for('editor', job_id=r.id) }}" class="btn btn-sm btn-outline-secondary">
+                <a href="{{ url_for('editor', job_id=r.id) }}" class="btn btn-sm btn-outline-secondary" title="Edit">
                   <i class="bi bi-pencil"></i>
                 </a>
+                <button type="button" class="btn btn-sm btn-outline-secondary" title="Rename"
+                        onclick="renameProject('{{ r.id }}', {{ r.name | tojson }})">
+                  <i class="bi bi-input-cursor-text"></i>
+                </button>
+                <form method="post" action="{{ url_for('duplicate_project', job_id=r.id) }}" style="display:inline;">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                  <button type="submit" class="btn btn-sm btn-outline-secondary" title="Duplicate">
+                    <i class="bi bi-files"></i>
+                  </button>
+                </form>
                 <form method="post" action="{{ url_for('delete_project', job_id=r.id) }}" style="display:inline;">
-                  <button type="submit" class="btn btn-sm btn-outline-danger" onclick="return confirm('Delete {{ r.name }}?');">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                  <button type="submit" class="btn btn-sm btn-outline-danger" title="Delete" onclick="return confirm('Delete {{ r.name }}?');">
                     <i class="bi bi-trash"></i>
                   </button>
                 </form>
@@ -96,6 +190,71 @@
           {% endfor %}
         </tbody>
       </table>
+    </div>
+
+    <!-- Mobile cards -->
+    <div class="d-md-none">
+      {% for r in g['items'] %}
+      {% set job = r.job %}
+      {% set stage = job.publish_stage or 'draft' %}
+      <div class="mobile-project-card">
+        <div class="d-flex align-items-start gap-2 mb-2">
+          <input type="checkbox" class="form-check-input project-cb mt-1" name="job_ids" value="{{ r.id }}" form="bulkDeleteForm">
+          <div class="flex-grow-1 min-width-0">
+            <a href="{{ url_for('editor', job_id=r.id) }}" class="project-name-link" style="font-size:0.96rem;">
+              {{ r.name.replace('_', ' ') }}
+            </a>
+            {% if r.name != r.id %}<div class="text-muted" style="font-size:0.72rem;"><code>{{ r.id }}</code></div>{% endif %}
+          </div>
+        </div>
+        <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-2">
+          <div class="d-flex align-items-center gap-2">
+            {% if job.status == 'completed' %}
+              <span class="badge" style="background:var(--accent2);">Done</span>
+            {% elif job.status == 'queued' %}
+              <span class="badge bg-info text-dark">Queued</span>
+            {% elif job.status == 'rendering' %}
+              <span class="badge bg-primary">Rendering</span>
+            {% elif job.status == 'error' %}
+              <span class="badge" style="background:var(--danger);">Error</span>
+            {% elif job.status == 'cancelled' %}
+              <span class="badge bg-secondary">Cancelled</span>
+            {% elif job.status == 'interrupted' %}
+              <span class="badge bg-warning text-dark">Interrupted</span>
+            {% else %}
+              <span class="badge" style="background:var(--accent);">{{ job.status }}</span>
+            {% endif %}
+            <select class="form-select form-select-sm stage-select stage-{{ stage }}"
+                    onchange="updateProjectStage('{{ r.id }}', this)">
+              <option value="draft" {% if stage == 'draft' %}selected{% endif %}>Draft</option>
+              <option value="in_review" {% if stage == 'in_review' %}selected{% endif %}>In Review</option>
+              <option value="ready_to_publish" {% if stage == 'ready_to_publish' %}selected{% endif %}>Ready to Publish</option>
+            </select>
+          </div>
+          <span class="text-muted" style="font-size:0.75rem;">
+            {% if r.updated %}{{ r.updated.strftime('%d.%m %H:%M') }}{% endif %}
+          </span>
+        </div>
+        <div class="d-flex align-items-center justify-content-between flex-wrap gap-2">
+          <div class="d-flex gap-2 small">
+            {% if job.video %}<a href="/download/{{ job.video }}" target="_blank">Video</a>{% endif %}
+            {% if job.srt %}<a href="/download/{{ job.srt }}" target="_blank">SRT</a>{% endif %}
+          </div>
+          <div class="d-flex gap-1">
+            <a href="{{ url_for('editor', job_id=r.id) }}" class="btn btn-sm btn-outline-secondary" title="Edit"><i class="bi bi-pencil"></i></a>
+            <button type="button" class="btn btn-sm btn-outline-secondary" title="Rename" onclick="renameProject('{{ r.id }}', {{ r.name | tojson }})"><i class="bi bi-input-cursor-text"></i></button>
+            <form method="post" action="{{ url_for('duplicate_project', job_id=r.id) }}" style="display:inline;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <button type="submit" class="btn btn-sm btn-outline-secondary" title="Duplicate"><i class="bi bi-files"></i></button>
+            </form>
+            <form method="post" action="{{ url_for('delete_project', job_id=r.id) }}" style="display:inline;">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+              <button type="submit" class="btn btn-sm btn-outline-danger" title="Delete" onclick="return confirm('Delete {{ r.name }}?');"><i class="bi bi-trash"></i></button>
+            </form>
+          </div>
+        </div>
+      </div>
+      {% endfor %}
     </div>
   </div>
   {% endfor %}
@@ -108,4 +267,50 @@
   </a>
 </div>
 {% endif %}
+<form id="renameProjectForm" method="post" class="d-none">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <input type="hidden" name="name" id="renameProjectInput">
+</form>
+<script>
+async function updateProjectStage(jobId, selectEl) {
+  const stage = selectEl.value;
+  selectEl.classList.remove('stage-draft', 'stage-in_review', 'stage-ready_to_publish');
+  selectEl.classList.add('stage-' + stage);
+  try {
+    const r = await fetch(`/projects/${encodeURIComponent(jobId)}/stage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+      body: JSON.stringify({ stage }),
+    });
+    if (!r.ok) {
+      alert('Failed to update project stage');
+    }
+  } catch (err) {
+    alert('Error updating stage: ' + err.message);
+  }
+}
+function renameProject(jobId, currentName) {
+  const next = prompt('New project name:', currentName || '');
+  if (!next || !next.trim()) return;
+  const form = document.getElementById('renameProjectForm');
+  form.action = '/rename_project/' + encodeURIComponent(jobId);
+  document.getElementById('renameProjectInput').value = next.trim();
+  form.submit();
+}
+function updateBulkBtn() {
+  const checked = document.querySelectorAll('.project-cb:checked').length;
+  const btn = document.getElementById('bulkDeleteBtn');
+  const cnt = document.getElementById('selectedCount');
+  if (cnt) cnt.textContent = checked;
+  if (btn) btn.classList.toggle('d-none', checked === 0);
+}
+document.querySelectorAll('.project-cb').forEach(cb => cb.addEventListener('change', updateBulkBtn));
+document.querySelectorAll('.select-group-cb').forEach(gcb => {
+  gcb.addEventListener('change', function() {
+    const tbl = this.closest('table');
+    if (tbl) tbl.querySelectorAll('.project-cb').forEach(cb => { cb.checked = gcb.checked; });
+    updateBulkBtn();
+  });
+});
+</script>
 {% endblock %}

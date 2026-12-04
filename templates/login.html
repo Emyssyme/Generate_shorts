@@ -10,6 +10,7 @@
       </div>
       <div class="card-body p-4">
         <form method="post">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <div class="mb-3">
                 <label class="form-label fw-semibold">Username</label>
                 <input type="text" name="username" class="form-control" required autofocus>

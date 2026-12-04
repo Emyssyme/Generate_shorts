@@ -1,0 +1,19 @@
+services:
+  shorts-studio:
+    build: .
+    ports:
+      - "5015:5015"
+    env_file:
+      - .env
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "5015"
+      FLASK_DEBUG: "0"
+    volumes:
+      - ./downloads:/app/downloads
+      - ./fonts:/app/fonts
+      - ./template_assets:/app/template_assets
+      - ./jobs.db:/app/jobs.db
+      - ./cache.db:/app/cache.db
+      - ./templates.db:/app/templates.db
+    restart: unless-stopped

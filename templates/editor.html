@@ -123,7 +123,14 @@
       <span class="text-muted fw-normal fs-6 ms-2">{{ job_key }}</span>
     </h5>
   </div>
-  <div class="d-flex gap-2 mt-1 mt-md-0">
+  <div class="d-flex gap-2 mt-1 mt-md-0 align-items-center flex-wrap">
+    {% set cur_stage = job.publish_stage or 'draft' %}
+    <select id="editorStageSelect" class="form-select form-select-sm" style="width:auto;"
+            onchange="fetch('/projects/{{ job_key }}/stage',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({stage:this.value})})">
+      <option value="draft" {% if cur_stage == 'draft' %}selected{% endif %}>Draft</option>
+      <option value="in_review" {% if cur_stage == 'in_review' %}selected{% endif %}>In Review</option>
+      <option value="ready_to_publish" {% if cur_stage == 'ready_to_publish' %}selected{% endif %}>Ready to Publish</option>
+    </select>
     <a href="/download/{{ job.video }}" class="btn btn-sm" style="background:var(--accent2);color:#fff;">
       <i class="bi bi-download"></i> Download
     </a>
@@ -149,6 +156,7 @@
 </div>
 
 <form method="post" enctype="multipart/form-data" id="editForm" novalidate>
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
   <!-- Hidden fields -->
   <input type="hidden" name="overlay_x" id="overlayX" value="{{ job.overlay_x or 10 }}">
   <input type="hidden" name="overlay_y" id="overlayY" value="{{ job.overlay_y or 10 }}">
@@ -192,6 +200,9 @@
         <button type="button" id="pauseBtn" class="btn btn-sm btn-outline-secondary btn-icon" title="Pause"><i class="bi bi-pause-fill"></i></button>
         <button type="button" id="nextSubBtn" class="btn btn-sm btn-outline-secondary btn-icon" title="Next"><i class="bi bi-skip-forward-fill"></i></button>
         <input type="range" id="timeSlider" min="0" max="0" step="0.01" class="form-range flex-grow-1" style="accent-color:var(--accent);">
+      </div>
+      <div class="mb-2">
+        <canvas id="waveformCanvas" height="44" style="width:100%;height:44px;background:var(--surface2);border:1px solid var(--border);border-radius:8px;cursor:pointer;display:block;" title="Click to seek on waveform"></canvas>
       </div>
 
       <!-- Subtitle live editor -->
@@ -317,10 +328,41 @@
               <input type="number" name="sub_highlight_opacity" id="subHighlightOpacity" class="form-control form-control-sm"
                      value="{{ job.sub_highlight_opacity or 100 }}" min="0" max="100">
             </div>
+            <div style="flex:1;min-width:110px;"><label>Style Preset</label>
+              <select name="sub_style_preset" id="subStylePreset" class="form-select form-select-sm">
+                {% set sp = job.sub_style_preset or 'default' %}
+                <option value="default" {% if sp == 'default' %}selected{% endif %}>Default</option>
+                <option value="pop_in" {% if sp == 'pop_in' %}selected{% endif %}>Pop-in</option>
+                <option value="speaker_colors" {% if sp == 'speaker_colors' %}selected{% endif %}>Speaker Colors</option>
+                <option value="emoji" {% if sp == 'emoji' %}selected{% endif %}>Emoji</option>
+              </select>
+            </div>
           </div>
-          <!-- SRT textarea -->
-          <label class="small fw-semibold text-muted text-uppercase" style="font-size:0.7rem;">SRT Content</label>
+          <!-- SRT textarea + Undo/Redo + Translate + AI Metadata -->
+          <div class="d-flex justify-content-between align-items-center flex-wrap gap-1 mt-1">
+            <label class="small fw-semibold text-muted text-uppercase" style="font-size:0.7rem;">SRT Content <span id="autosaveStatus" class="text-muted ms-1" style="text-transform:none;"></span></label>
+            <div class="btn-group btn-group-sm">
+              <button type="button" class="btn btn-outline-secondary py-0 px-2" id="srtUndoBtn" title="Undo SRT edit"><i class="bi bi-arrow-counterclockwise"></i></button>
+              <button type="button" class="btn btn-outline-secondary py-0 px-2" id="srtRedoBtn" title="Redo SRT edit"><i class="bi bi-arrow-clockwise"></i></button>
+              <button type="button" class="btn btn-outline-info py-0 px-2" id="aiMetaBtn" title="Generate YouTube title, description & chapters with Gemini"><i class="bi bi-stars"></i> AI Metadata</button>
+              <button type="button" class="btn btn-outline-info py-0 px-2" id="aiHighlightsBtn" title="Find best short clips with Gemini"><i class="bi bi-scissors"></i> Highlights</button>
+            </div>
+          </div>
+          <div class="input-group input-group-sm mt-1">
+            <select id="translateLang" class="form-select form-select-sm" style="max-width:130px;">
+              <option value="en">English</option>
+              <option value="ro">Română</option>
+              <option value="es">Español</option>
+              <option value="fr">Français</option>
+              <option value="de">Deutsch</option>
+              <option value="it">Italiano</option>
+            </select>
+            <button type="button" class="btn btn-outline-secondary" id="translateSrtBtn"><i class="bi bi-translate"></i> Translate SRT</button>
+          </div>
           <textarea id="srtTextarea" name="srt_text" class="form-control mt-1" rows="14" style="font-size:0.78rem;">{{ srt_content }}</textarea>
+          <div id="aiMetaBox" class="mt-2 d-none">
+            <pre id="aiMetaOutput" class="log-box mb-0" style="max-height:180px;font-size:0.75rem;"></pre>
+          </div>
         </div>
       </div>
 
@@ -514,6 +556,18 @@
               </div>
             </div>
           </div>
+          <div class="d-flex gap-3 mt-1 mb-1 flex-wrap">
+            <div class="form-check form-switch">
+              <input class="form-check-input" type="checkbox" name="audio_loudnorm" value="1" id="audioLoudnorm"
+                     {% if job.audio_loudnorm %}checked{% endif %}>
+              <label class="form-check-label small" for="audioLoudnorm">Normalize loudness (-14 LUFS)</label>
+            </div>
+            <div class="form-check form-switch">
+              <input class="form-check-input" type="checkbox" name="audio_denoise" value="1" id="audioDenoise"
+                     {% if job.audio_denoise %}checked{% endif %}>
+              <label class="form-check-label small" for="audioDenoise">Audio Denoise</label>
+            </div>
+          </div>
           <small class="text-muted" style="font-size:0.65rem;">
             Trim: enter seconds or HH:MM:SS. Speed: 0.5=half, 2.0=double. Cut segment removes middle part. Select "Video" layer to drag/scroll on canvas. Crop fields are in pixels.
           </small>
@@ -579,12 +633,28 @@
         <button type="submit" class="btn btn-sm btn-primary fw-semibold" id="renderBtn" name="render" value="1">
           <i class="bi bi-film"></i> Render
         </button>
-        <button type="button" class="btn btn-sm btn-outline-info" id="previewBtn" title="Quick low-quality preview">
+        <button type="submit" class="btn btn-sm btn-outline-info" id="previewBtn" name="preview_mode_btn" value="1" title="Quick low-quality preview">
           <i class="bi bi-eye"></i> Preview
         </button>
-        <a href="/download/{{ job.video }}" class="btn btn-sm" style="background:var(--accent2);color:#fff;">
+        <a href="/download/{{ job.video }}" id="downloadVideoBtn" class="btn btn-sm" style="background:var(--accent2);color:#fff;">
           <i class="bi bi-download"></i> Download
         </a>
+      </div>
+      <!-- Background render progress -->
+      <div id="renderProgressBox" class="card p-2 mb-3 {% if job.render_status != 'rendering' %}d-none{% endif %}">
+        <div class="d-flex justify-content-between align-items-center mb-1">
+          <small id="renderProgressLabel" class="fw-semibold">
+            <span class="spinner-border spinner-border-sm me-1"></span>
+            Rendering... {{ job.render_progress or 0 }}%
+          </small>
+          <button type="button" class="btn btn-sm btn-outline-danger py-0 px-2" id="cancelRenderBtn">
+            <i class="bi bi-x-circle"></i> Cancel
+          </button>
+        </div>
+        <div class="progress" style="height:6px;">
+          <div id="renderProgressBar" class="progress-bar progress-bar-striped progress-bar-animated"
+               role="progressbar" style="width:{{ job.render_progress or 0 }}%;"></div>
+        </div>
       </div>
       <!-- Hidden preview mode toggle -->
       <input type="hidden" name="preview_mode" id="previewMode" value="0">
@@ -658,6 +728,9 @@ function collectConfig() {
     video_pan_x:        document.getElementById('videoPanX')?.value || '0',
     video_pan_y:        document.getElementById('videoPanY')?.value || '0',
     audio_boost_db:     document.getElementById('audioBoost')?.value || '0',
+    audio_loudnorm:     document.getElementById('audioLoudnorm')?.checked ? '1' : '',
+    audio_denoise:      document.getElementById('audioDenoise')?.checked ? '1' : '',
+    sub_style_preset:   document.getElementById('subStylePreset')?.value || 'default',
     sub_word_spacing:   document.getElementById('subWordSpacing')?.value || '0',
   };
 }
@@ -865,9 +938,120 @@ document.getElementById('deleteTemplateBtn').addEventListener('click', async () 
 // ═══════════════════════════════════════════════
 //  Form submit handler
 // ═══════════════════════════════════════════════
+const EDITOR_JOB_ID = {{ job_key | tojson }};
+const _editorSocket = typeof io !== 'undefined' ? io() : null;
+let _renderPollTimer = null;
+
+function setRenderButtonsBusy(busy, isPreview) {
+  const renderBtn = document.getElementById('renderBtn');
+  const previewBtn = document.getElementById('previewBtn');
+  if (renderBtn) {
+    renderBtn.disabled = busy;
+    renderBtn.innerHTML = busy && !isPreview
+      ? '<span class="spinner-border spinner-border-sm"></span> Rendering...'
+      : '<i class="bi bi-film"></i> Render';
+  }
+  if (previewBtn) {
+    previewBtn.disabled = busy;
+    previewBtn.innerHTML = busy && isPreview
+      ? '<span class="spinner-border spinner-border-sm"></span> Previewing...'
+      : '<i class="bi bi-eye"></i> Preview';
+  }
+}
+
+function stopRenderTracking() {
+  if (_renderPollTimer) {
+    clearInterval(_renderPollTimer);
+    _renderPollTimer = null;
+  }
+}
+
+function applyRenderProgress(data) {
+  if (!data) return;
+  const st = data.render_status;
+  const pct = Math.max(0, Math.min(100, parseInt(data.render_progress || 0)));
+  const box = document.getElementById('renderProgressBox');
+  const bar = document.getElementById('renderProgressBar');
+  const lbl = document.getElementById('renderProgressLabel');
+
+  if (st === 'rendering') {
+    if (box) box.classList.remove('d-none');
+    if (bar) bar.style.width = pct + '%';
+    if (lbl) lbl.innerHTML = `<span class="spinner-border spinner-border-sm me-1"></span> ${data.render_preview ? 'Previewing' : 'Rendering'}... ${pct}%`;
+    setRenderButtonsBusy(true, !!data.render_preview);
+  } else if (st === 'completed') {
+    stopRenderTracking();
+    if (box) box.classList.add('d-none');
+    if (bar) bar.style.width = '100%';
+    setRenderButtonsBusy(false, false);
+    if (data.video) {
+      const dl = document.getElementById('downloadVideoBtn');
+      if (dl) dl.href = '/download/' + encodeURIComponent(data.video) + '?t=' + Date.now();
+    }
+    flashMsg(data.render_preview ? 'Preview rendered! Ready to download.' : 'Video rendered successfully!', 'success');
+  } else if (st === 'cancelled') {
+    stopRenderTracking();
+    if (box) box.classList.add('d-none');
+    setRenderButtonsBusy(false, false);
+    flashMsg('Render cancelled.', 'warning');
+  } else if (st === 'error' || st === 'interrupted') {
+    stopRenderTracking();
+    if (box) box.classList.add('d-none');
+    setRenderButtonsBusy(false, false);
+    flashMsg(data.render_error || 'Render failed — check server logs.', 'danger');
+  }
+}
+
+async function pollRenderStatusOnce() {
+  try {
+    const r = await fetch(`/editor/${encodeURIComponent(EDITOR_JOB_ID)}/status`);
+    if (!r.ok) return;
+    const data = await r.json();
+    applyRenderProgress(data);
+  } catch (err) { /* ignore transient network error */ }
+}
+
+function startRenderTracking() {
+  stopRenderTracking();
+  if (_editorSocket && _editorSocket.connected) {
+    _editorSocket.emit('join_job', { job_id: EDITOR_JOB_ID });
+  }
+  pollRenderStatusOnce();
+  _renderPollTimer = setInterval(() => {
+    if (!_editorSocket || !_editorSocket.connected) {
+      pollRenderStatusOnce();
+    }
+  }, 1500);
+}
+
+if (_editorSocket) {
+  _editorSocket.on('connect', () => {
+    _editorSocket.emit('join_job', { job_id: EDITOR_JOB_ID });
+  });
+  _editorSocket.on('job_update', (payload) => {
+    if (payload && payload.job_id === EDITOR_JOB_ID && payload.render_status) {
+      applyRenderProgress(payload);
+    }
+  });
+}
+
+document.getElementById('cancelRenderBtn')?.addEventListener('click', async () => {
+  const btn = document.getElementById('cancelRenderBtn');
+  if (btn) btn.disabled = true;
+  try {
+    await fetch(`/editor/${encodeURIComponent(EDITOR_JOB_ID)}/cancel`, { method: 'POST' });
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+if ({{ (job.render_status == 'rendering') | tojson }}) {
+  startRenderTracking();
+}
+
 const editForm = document.getElementById('editForm');
 if (editForm) {
-  editForm.addEventListener('submit', e => {
+  editForm.addEventListener('submit', async e => {
     const disp = document.getElementById('subtitleDisplay');
     const ta = document.getElementById('srtTextarea');
     if (disp && ta && currentSubIndex !== -1 && srtEntries[currentSubIndex]) {
@@ -882,12 +1066,37 @@ if (editForm) {
       lines.splice(start, end - start + 1, ...newTextLines);
       ta.value = lines.join('\n');
     }
-    if (e.submitter && e.submitter.id === 'renderBtn') {
-      const btn = document.getElementById('renderBtn');
-      if (btn) {
-        btn.disabled = true;
-        btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Rendering...';
+    const submitterId = e.submitter ? e.submitter.id : '';
+    const isRenderAction = submitterId === 'renderBtn' || submitterId === 'previewBtn';
+    if (submitterId === 'renderBtn') {
+      document.getElementById('previewMode').value = '0';
+    } else if (submitterId === 'previewBtn') {
+      document.getElementById('previewMode').value = '1';
+    }
+    if (!isRenderAction) return;
+
+    e.preventDefault();
+    const isPreview = document.getElementById('previewMode').value === '1';
+    applyRenderProgress({ render_status: 'rendering', render_progress: 0, render_preview: isPreview });
+
+    try {
+      const formData = new FormData(editForm);
+      const r = await fetch(`/editor/${encodeURIComponent(EDITOR_JOB_ID)}`, {
+        method: 'POST',
+        headers: { 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json' },
+        body: formData,
+      });
+      const data = await r.json();
+      if (!r.ok || !data.ok) {
+        applyRenderProgress({ render_status: 'error', render_error: data.error || 'Failed to start render' });
+        return;
       }
+      startRenderTracking();
+    } catch (err) {
+      applyRenderProgress({ render_status: 'error', render_error: err.message || 'Network error starting render' });
+    } finally {
+      const progressEl = document.getElementById('uploadProgress');
+      if (progressEl) progressEl.classList.add('d-none');
     }
   });
 }
@@ -1287,7 +1496,10 @@ function getConf() {
     subColor: getFastColor('subColor'),
     subHighlightBg: getFastColor('subHighlightColor'),
     subHighlightText: getFastColor('subHighlightTextColor'),
-    subHighlightOpacity: parseInt(document.getElementById('subHighlightOpacity')?.value) / 100 || 1,
+    subHighlightOpacity: (() => {
+      const v = parseInt(document.getElementById('subHighlightOpacity')?.value);
+      return Number.isFinite(v) ? Math.max(0, Math.min(100, v)) / 100 : 1;
+    })(),
     subStroke: getFastColor('subStrokeColor'),
     subOutlineW: parseFloat(document.getElementById('subOutlineW').value) || 2,
     subHlBox: parseFloat(document.getElementById('subHlBox').value) || 16,
@@ -1478,6 +1690,175 @@ function drawFrame() {
 
 document.getElementById('srtTextarea').addEventListener('input', () => { srtEntries = parseSRT(document.getElementById('srtTextarea').value); });
 srtEntries = parseSRT(document.getElementById('srtTextarea').value);
+
+// ── SRT Undo / Redo + Gemini AI Metadata/Highlights ──────────────────────
+(function() {
+  const ta = document.getElementById('srtTextarea');
+  if (!ta) return;
+  const undoStack = [ta.value];
+  let idx = 0;
+  let ignoreInput = false;
+  ta.addEventListener('input', () => {
+    if (ignoreInput) return;
+    if (undoStack[idx] === ta.value) return;
+    undoStack.splice(idx + 1);
+    undoStack.push(ta.value);
+    if (undoStack.length > 60) undoStack.shift();
+    idx = undoStack.length - 1;
+  });
+  function applyHistory(newIdx) {
+    if (newIdx < 0 || newIdx >= undoStack.length) return;
+    idx = newIdx;
+    ignoreInput = true;
+    ta.value = undoStack[idx];
+    srtEntries = parseSRT(ta.value);
+    ignoreInput = false;
+  }
+  document.getElementById('srtUndoBtn')?.addEventListener('click', () => applyHistory(idx - 1));
+  document.getElementById('srtRedoBtn')?.addEventListener('click', () => applyHistory(idx + 1));
+
+  async function runAiMeta(mode) {
+    const box = document.getElementById('aiMetaBox');
+    const out = document.getElementById('aiMetaOutput');
+    if (box && out) {
+      box.classList.remove('d-none');
+      out.textContent = 'Generating with Gemini...';
+    }
+    try {
+      const r = await fetch(`/editor/${encodeURIComponent(EDITOR_JOB_ID)}/metadata`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode }),
+      });
+      const data = await r.json();
+      if (out) {
+        out.textContent = data.ok ? JSON.stringify(data.result, null, 2) : ('Error: ' + (data.error || 'failed'));
+      }
+    } catch (err) {
+      if (out) out.textContent = 'Error: ' + err.message;
+    }
+  }
+  document.getElementById('aiMetaBtn')?.addEventListener('click', () => runAiMeta('metadata'));
+  document.getElementById('aiHighlightsBtn')?.addEventListener('click', () => runAiMeta('highlights'));
+
+  // ── Translate SRT ────────────────────────────────────────────────────────
+  document.getElementById('translateSrtBtn')?.addEventListener('click', async () => {
+    const lang = document.getElementById('translateLang')?.value || 'en';
+    const btn = document.getElementById('translateSrtBtn');
+    if (btn) btn.disabled = true;
+    try {
+      const r = await fetch(`/editor/${encodeURIComponent(EDITOR_JOB_ID)}/translate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target_language: lang, srt_text: ta.value, save: true }),
+      });
+      const data = await r.json();
+      if (data.ok && data.srt_text) {
+        ta.value = data.srt_text;
+        ta.dispatchEvent(new Event('input'));
+        flashMsg(`SRT translated to ${lang}!`, 'success');
+      } else {
+        flashMsg(data.error || 'Translation failed', 'danger');
+      }
+    } catch (err) {
+      flashMsg('Translation error: ' + err.message, 'danger');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  // ── Autosave (localStorage + debounced server save) ──────────────────────
+  const autosaveEl = document.getElementById('autosaveStatus');
+  const draftKey = 'shorts_srt_draft_' + EDITOR_JOB_ID;
+  let autosaveTimer = null;
+  function scheduleAutosave() {
+    if (autosaveEl) autosaveEl.textContent = '· Unsaved';
+    try { localStorage.setItem(draftKey, ta.value); } catch (_) {}
+    clearTimeout(autosaveTimer);
+    autosaveTimer = setTimeout(async () => {
+      try {
+        const fd = new FormData(document.getElementById('editForm'));
+        fd.set('save', '1');
+        const r = await fetch(`/editor/${encodeURIComponent(EDITOR_JOB_ID)}`, {
+          method: 'POST',
+          headers: { 'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json' },
+          body: fd,
+        });
+        if (r.ok && autosaveEl) autosaveEl.textContent = '· Saved';
+      } catch (_) {}
+    }, 2500);
+  }
+  ta.addEventListener('input', scheduleAutosave);
+})();
+
+// ── Audio Waveform visualizer + click-to-seek ─────────────────────────────
+(function() {
+  const wfCanvas = document.getElementById('waveformCanvas');
+  const vid = document.getElementById('sourceVideo');
+  if (!wfCanvas || !vid) return;
+  const wctx = wfCanvas.getContext('2d');
+  let peaks = null;
+
+  function drawWaveform() {
+    const w = wfCanvas.width = wfCanvas.clientWidth || 400;
+    const h = wfCanvas.height = 44;
+    wctx.clearRect(0, 0, w, h);
+    if (!peaks || !peaks.length) return;
+    const dur = vid.duration || 1;
+    const progress = Math.max(0, Math.min(1, (vid.currentTime || 0) / dur));
+    const barW = w / peaks.length;
+    for (let i = 0; i < peaks.length; i++) {
+      const amp = peaks[i];
+      const bh = Math.max(2, amp * (h - 6));
+      const x = i * barW;
+      const y = (h - bh) / 2;
+      wctx.fillStyle = (i / peaks.length) <= progress ? '#58a6ff' : '#484f58';
+      wctx.fillRect(x, y, Math.max(1, barW - 0.5), bh);
+    }
+    const px = progress * w;
+    wctx.fillStyle = '#3fb950';
+    wctx.fillRect(px - 1, 0, 2, h);
+  }
+
+  async function loadWaveform() {
+    const src = vid.querySelector('source')?.src || vid.currentSrc;
+    if (!src || !window.AudioContext) return;
+    try {
+      const resp = await fetch(src);
+      const buf = await resp.arrayBuffer();
+      const actx = new (window.AudioContext || window.webkitAudioContext)();
+      const decoded = await actx.decodeAudioData(buf);
+      const ch = decoded.getChannelData(0);
+      const bins = 180;
+      const step = Math.max(1, Math.floor(ch.length / bins));
+      const out = [];
+      for (let i = 0; i < bins; i++) {
+        let maxV = 0;
+        const start = i * step;
+        const end = Math.min(ch.length, start + step);
+        for (let j = start; j < end; j += Math.max(1, Math.floor((end - start) / 40))) {
+          const v = Math.abs(ch[j]);
+          if (v > maxV) maxV = v;
+        }
+        out.push(maxV);
+      }
+      const norm = Math.max(0.01, ...out);
+      peaks = out.map(v => v / norm);
+      drawWaveform();
+      actx.close().catch(() => {});
+    } catch (_) {}
+  }
+
+  wfCanvas.addEventListener('click', (e) => {
+    if (!vid.duration) return;
+    const rect = wfCanvas.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    vid.currentTime = ratio * vid.duration;
+    drawWaveform();
+  });
+  vid.addEventListener('timeupdate', drawWaveform);
+  vid.addEventListener('loadedmetadata', loadWaveform);
+})();
 // Explicitly load all @font-face fonts before starting the preview loop.
 // Canvas text does NOT trigger browser font loading (only DOM text does),
 // so we must call document.fonts.load() for every font family declared in CSS.
@@ -1922,12 +2303,9 @@ function flashMsg(text, type) {
 // ═══════════════════════════════════════════════
 document.getElementById('previewBtn')?.addEventListener('click', () => {
   document.getElementById('previewMode').value = '1';
-  const renderBtn = document.getElementById('renderBtn');
-  if (renderBtn) {
-    renderBtn.disabled = true;
-    renderBtn.innerHTML = '<span class="spinner-border spinner-border-sm"></span> Previewing...';
-  }
-  document.getElementById('editForm').requestSubmit(renderBtn);
+});
+document.getElementById('renderBtn')?.addEventListener('click', () => {
+  document.getElementById('previewMode').value = '0';
 });
 </script>
 {% endblock %}
